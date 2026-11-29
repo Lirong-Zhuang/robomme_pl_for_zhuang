@@ -209,10 +209,11 @@ BUTTON_UNMASK_DESCRIPTION = TaskDescription(
     ),
     operational_notes=(
         (
-            "Button pressing: press the button at the beginning. Early during the "
-            "press, the colored cubes are visible; the containers then return to the "
-            "table and hide them. Some containers may be empty. Memorize which "
-            "container position corresponds to each cube before the cubes are hidden."
+            "Button pressing: at the beginning the containers cover their original "
+            "positions. Pressing the button lifts the containers and unmasks the "
+            "colored cubes; the containers then return to the table and hide them "
+            "again. Some containers may be empty. Memorize which container position "
+            "corresponds to each cube before the cubes are hidden again."
         ),
         (
             "Unmasking: identify and pick up the container or containers hiding the "
@@ -221,7 +222,12 @@ BUTTON_UNMASK_DESCRIPTION = TaskDescription(
         ),
     ),
     keyframe_reference_evidence=(
-        "the colored cubes are visible; the containers then return to the table and hide them"
+        "Pressing the button lifts the containers and unmasks the colored cubes; the "
+        "containers then return to the table and hide them again"
+    ),
+    multi_keyframe_evidence=(
+        "Pressing the button lifts the containers and unmasks the colored cubes; the "
+        "containers then return to the table and hide them again"
     ),
 )
 
@@ -329,10 +335,12 @@ BUTTON_UNMASK_SWAP_DESCRIPTION = TaskDescription(
     ),
     operational_notes=(
         (
-            "Button pressing: press both buttons. Early during pressing, the colored "
-            "cubes are visible; the containers then cover them and keep them hidden "
-            "while some containers swap positions. Remember the initial cube-to-"
-            "container correspondence and track the same containers across the swaps."
+            "Button pressing: before unmasking, the containers rest over their "
+            "original positions. Press both buttons. After unmasking, the colored "
+            "cubes are clearly visible; the containers then cover them and keep them "
+            "hidden while some containers swap positions. Remember the revealed "
+            "cube-to-container correspondence and track the same containers across "
+            "the swaps."
         ),
         (
             "Button subgoals: represent the two presses as separate fixed subgoal "
@@ -345,7 +353,7 @@ BUTTON_UNMASK_SWAP_DESCRIPTION = TaskDescription(
             "the requested order when multiple pickups are required."
         ),
     ),
-    keyframe_reference_evidence="the colored cubes are visible; the containers then cover them",
+    keyframe_reference_evidence="After unmasking, the colored cubes are clearly visible",
     multi_keyframe_evidence="some containers swap positions",
 )
 
@@ -378,13 +386,17 @@ PICK_HIGHLIGHT_DESCRIPTION = TaskDescription(
             "confirmed press remains completed after the button returns to rest."
         ),
         (
-            "Highlighted-cube picking: white disks follow the episode clock and "
-            "serve only to identify the pickup targets. Retain the earliest clear "
-            "overall frame with white disks beneath the targets, even if the final "
-            "frame has lost them. Pick up each identified cube at least once."
+            "Highlighted-cube picking: the initial state has no white disks. The "
+            "disks then appear beneath the target cubes for a brief episode-clock "
+            "window and disappear again. They serve only to identify the pickup "
+            "targets. Pick up each identified cube at least once."
         ),
     ),
-    keyframe_reference_evidence="earliest clear overall frame with white disks beneath the targets",
+    keyframe_reference_evidence="disks then appear beneath the target cubes",
+    multi_keyframe_evidence=(
+        "the initial state has no white disks. The disks then appear beneath the "
+        "target cubes for a brief episode-clock window and disappear again"
+    ),
 )
 
 

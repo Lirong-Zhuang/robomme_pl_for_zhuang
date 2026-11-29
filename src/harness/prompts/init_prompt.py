@@ -21,7 +21,7 @@ from .task_description import get_task_description
 
 
 TASK_CONFIG_SCHEMA_VERSION = "task_config.v1"
-INIT_PROMPT_VERSION = "minimal_task_config_v40_visible_button_press_cycle"
+INIT_PROMPT_VERSION = "minimal_task_config_v41_three_information_profiles"
 DIRECT_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_direct_json_v1"
 
 
@@ -262,31 +262,32 @@ Critical context-inference task:
   decision would lack evidence without it. Include it only if task_goal, ordinary
   runtime observations, and the other retained sources cannot supply that evidence.
 - Tie each save condition to an event supported by the current task description,
-  and state which later decision needs the retained evidence. Multiple keyframes
-  require a later scene change explicitly stated in the current task description
-  or operational notes and evidence that must be retained at multiple times.
-  A shared trigger action does not justify copying a capture policy. For an
-  occlusion, distinguish a cover lowering or returning into place from the cover
-  moving again after the target is hidden. If the current task only describes
-  the initial covering and the pre-cover view preserves identity, generate
-  exactly one single keyframe policy with frame_count=1. Only an explicitly
-  described later state change may justify additional policies or a sequence.
-- Use video_subgoal_list for necessary facts derived from the demonstration, and
-  keyframes for necessary visual evidence from the demonstration or live execution.
-  Use both only if omitting either leaves a gap. If a selected frame is already
+  and state which later decision needs the retained evidence. For every relevant
+  environment change, decide whether the states immediately before and after the
+  change must both survive beyond the ordinary observation window. If so, generate
+  ordered policies for both boundary states. In particular, preserve the relevant
+  before/during/after states when highlights appear and later disappear, and when
+  containers unmask targets and later cover them again. A shared trigger action
+  does not justify copying a capture policy; the visible state boundary does.
+- Use video_subgoal_list for necessary facts derived from a demonstration that
+  determine the ordered plan or strategy. Use keyframes for necessary transient or
+  changing visual evidence from live execution. If a selected frame is already
   available for the first action, use it to match the target in the current image.
-- List all needed sources separately in planning.information_sources. For example,
-  ["task_goal", "video_subgoal_list", "keyframes"] is valid even without a matching
-  example. Set planning.task_goal_sufficient true only for ["task_goal"].
+- Select exactly one of these three source profiles in planning.information_sources:
+  ["task_goal"], ["task_goal", "keyframes"], or
+  ["task_goal", "video_subgoal_list"]. Do not combine keyframes and
+  video_subgoal_list in one config. Set planning.task_goal_sufficient true only for
+  ["task_goal"].
 - When video is needed, planning.video_subgoal_list must be an object containing
   description_instruction and task_state_field. Otherwise it must be null.
 - If a video-derived fact selects one of several visually similar objects, make
   the ordered plan retain an observable identity or relative relation in the
   selected step's semantic arguments. A requested color or action alone may
-  identify what is hidden without identifying its visible container. If the
-  relation needs an image for later matching, retain that image as a keyframe.
-  In runtime prompts, infer the actual relation from the episode evidence and
-  mark the current target ambiguous when the observations cannot establish it.
+  identify what is hidden without identifying its visible container. Retain any
+  needed execution-start visual reference inside the video-derived step's
+  grasp_reference rather than adding the keyframe profile. In runtime prompts,
+  infer the actual relation from the episode evidence and mark the current target
+  ambiguous when the observations cannot establish it.
 - For a config with video_subgoal_list, require a grasp_reference argument for
   each planned grasp whose trusted action uses VLM points for grasping. Declare
   {{grasp_reference}} in the grasp subgoal's acceptance criteria so the harness
@@ -303,9 +304,10 @@ Critical context-inference task:
   values for the current episode, including later grasps, and retain the
   reference in the locked list. Use it to match the target on later calls.
   When the object moves, locate it again from live evidence.
-- Use one single policy when one frame is sufficient. Apply the explicit later
-  scene-change requirement above before adding multiple frames. Return an empty
-  list when no frames are needed. keyframe_save selects at most one frame per call.
+- Use ordered single policies to bracket distinct environment states. Use a sequence
+  only for continuous motion whose intermediate states must be tracked. Return an
+  empty list outside the keyframe profile. keyframe_save selects at most one frame
+  per call, so order policies by the time their save conditions can first occur.
 - Before finalizing keyframe policies, check whether task_goal, all evidence those
   policies will retain, and ordinary later observations are jointly sufficient to
   recover every target identity and cross-time correspondence needed at every later

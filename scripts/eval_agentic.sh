@@ -17,9 +17,8 @@ cd "$REPO_ROOT"
 # RoboMME task categories according to information source:
 # Task goal only: BinFill, StopCube, PickXtimes, SwingXtimes,  
 # Task goal + video list: MoveCube, VideoUnmask, VideoRepick, VideoPlaceButton, VideoPlaceOrder, InsertPeg, PatternLock, RouteStick，VideoUnmaskSwap,
-# Task goal + single keyframe: PickHighlight, ButtonUnmask,
-# Task goal + keyframes: ButtonUnmaskSwap,
-TASKS="PickHighlight"
+# Task goal + keyframes: PickHighlight, ButtonUnmask, ButtonUnmaskSwap,
+TASKS="PickHighlight, ButtonUnmask, ButtonUnmaskSwap"
 
 # Exact comma-separated episode IDs override NUM_EPISODES. Leave empty to run
 # episode IDs 0..NUM_EPISODES-1.

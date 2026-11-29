@@ -4,18 +4,13 @@ The active `task_config.v1` examples are named by how evidence is acquired and
 retained, rather than by task name:
 
 - `task_goal_only.json`
+- `task_goal_plus_keyframes.json`
 - `task_goal_plus_video_subgoal_list.json`
-- `task_goal_plus_keyframes_single_reference.json` for one saved frame
-- `task_goal_plus_keyframes.json` for evidence that spans multiple events
 
-Use this index to infer the sources the current task needs, then consult the
-examples for structure. The examples are non-exhaustive. Use one if it covers the
-needed structure, or combine complementary patterns from multiple examples.
-The multi-frame example is available only when the current task description
-explicitly documents a separate scene transition relevant to matching the target
-across time. A cover returning to hide the target completes the initial covering
-event. For that event alone, save one reference as soon as it identifies the
-target, when a retained reference is needed.
+Use this index to infer which one of the three source profiles the current task
+needs, then consult that example for structure. The examples are non-exhaustive;
+the task description, not example-task resemblance, determines the profile and
+capture events. Do not combine the keyframe and video-list profiles in one config.
 
 Each file is a worked structural and writing-style example. The init planner must
 still infer a new config for the current task; it must not copy an example as the
@@ -177,17 +172,19 @@ previously covered a requested cube.
 
 1. Use `task_goal` alone when it and ordinary current observations for live
    localization uniquely supply every item above.
-2. Include `video_subgoal_list` when a demonstration supplies a necessary fact
+2. Use `task_goal + keyframes` when transient or changing visual evidence from
+   live execution must remain available after it leaves the ordinary observation
+   window. Read the task description to locate every information-changing event,
+   then save the necessary states immediately before and after it. Highlight
+   appearance/disappearance and unmask/remask are canonical boundaries. Use ordered
+   `single` policies for distinct states and a `sequence` only for continuous motion.
+3. Use `task_goal + video_subgoal_list` when a demonstration supplies a necessary fact
    unavailable from the goal, ordinary runtime observations, or other retained
    sources. Examples include the strategy, subgoal order, and target identity.
    Encode those facts in the ordered subgoal list for later calls.
-3. Include `keyframes` when a frame from the initial demonstration or live execution
-   preserves task-relevant visual evidence needed later for planning or verification.
 
-For each proposed source, ask which required decision would lack evidence if
-that source were omitted. Combine sources only when each fills a gap.
-Consult complementary examples when needed, and derive the plan and capture
-conditions from the current task.
+For each profile, ask which required decision would lack evidence. Select one
+profile and derive its plan and capture conditions from the current task.
 
 ## Why the current examples use these profiles
 
@@ -215,30 +212,20 @@ The demonstration may also determine which visible instance to grasp when the
 goal already gives the action order. In that case retain each demonstrated
 correspondence and its execution-start grasp reference in the ordered list.
 
-### `task_goal_plus_keyframes_single_reference.json` — represented by PickHighlight
-
-PickHighlight automatically displays white disks beneath target cubes during
-an early episode window. One `single` policy preserves the first supplied
-overall frame that clearly shows the disks and the cubes they mark. Verify the
-button press from the downward press in the wrist process frames and the
-gripper's withdrawal in a later frame. The disks identify the pickup targets.
-When the final frame has lost the disks, save the matching process frame in
-the same call.
-
 ### `task_goal_plus_keyframes.json` — represented by ButtonUnmaskSwap
 
-ButtonUnmaskSwap requires two kinds of eval-time visual memory. One transient view
-preserves the colored-cube positions before visually similar containers hide them.
-The containers then swap while the cubes remain hidden, so an ordered sequence must
-propagate each initial identity to its final container position. The worked config
-therefore demonstrates both a single policy and a sequence policy under the same
-`task_goal + keyframes` source profile.
+ButtonUnmaskSwap brackets the unmask transition with one frame before containers
+lift and another clear frame after unmasking reveals the colored cubes. After the
+cubes are covered again, the containers swap while their identities remain hidden,
+so an ordered sequence propagates each revealed identity to its final position.
+The worked config therefore demonstrates ordered boundary `single` policies plus a
+continuous-motion `sequence` under the `task_goal + keyframes` profile.
 
-Apply both conditions above before transferring this sequence pattern. The
-relevant change is the explicitly described relocation of the already covered
-targets. Capture the initial reference before the cover hides the target.
-For the later relocation, retain matching process frames as soon
-as the motion is visible and preserve the first settled frame as the sequence end.
+For PickHighlight, the same profile should use ordered states before highlights
+appear, while the white disks identify their cubes, and after the highlights
+disappear. For ButtonUnmask without swapping, save the task-relevant states before
+unmasking, after the cubes are revealed, and after the containers cover them again.
+The init planner must decide these save points from the current task description.
 
 These files are also gold/reference outputs and end-to-end smoke-test fixtures. For
 an inference experiment, select a structural example based on the needed evidence

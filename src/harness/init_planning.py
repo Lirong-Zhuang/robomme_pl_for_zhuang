@@ -31,25 +31,25 @@ EXAMPLES_INDEX_PATH = (
     / "task_config_examples"
     / "README.md"
 )
-MULTI_KEYFRAME_EXAMPLE_PATH = EXAMPLES_INDEX_PATH.parent / "task_goal_plus_keyframes.json"
-COMMON_EXAMPLE_PATHS = tuple(
+PROFILE_EXAMPLE_PATHS = tuple(
     EXAMPLES_INDEX_PATH.parent / filename
     for filename in (
         "task_goal_only.json",
+        "task_goal_plus_keyframes.json",
         "task_goal_plus_video_subgoal_list.json",
-        "task_goal_plus_keyframes_single_reference.json",
     )
 )
 KEYFRAME_EVIDENCE_FINAL_CHECK = (
     "\n\nFinal check for this task only\n"
-    "Read the current task description and operational notes again after reading the examples. "
-    "Find an explicit later scene transition in that current task text before adding multiple keyframes. "
-    "A cover returning to the table to hide a target is the initial covering event. "
-    "For a task that only describes this covering event and asks you to retrieve the target, "
-    "use exactly one pre-cover policy with capture_mode=single and frame_count=1 when a saved frame is needed. "
-    "Include a sequence only if the current task text separately describes what moves or changes "
-    "after the initial event and multiple times must be retained to resolve the target. "
-    "Apply the same restriction to capture conditions and ordering rules. "
+    "Choose exactly one of the three information-source profiles described by the index: "
+    "task_goal only, task_goal plus keyframes, or task_goal plus video_subgoal_list. "
+    "Read the current task description and operational notes—not the example task name—to make this choice. "
+    "For a keyframe profile, identify every task-relevant environment transition described by the current task. "
+    "Create ordered capture policies for the observable states immediately before and after each "
+    "information-changing transition when both are needed later. In particular, bracket highlight "
+    "appearance/disappearance and unmask/remask transitions instead of reducing them to one reference frame. "
+    "Use separate single policies for distinct boundary states and a sequence only for a genuinely continuous "
+    "motion, such as covered containers swapping positions. keyframe_save can select only one frame per call. "
     "Return the complete task_config.v1 JSON."
 )
 REQUIRED_TOP_LEVEL_FIELDS = {
@@ -62,7 +62,11 @@ REQUIRED_TOP_LEVEL_FIELDS = {
     "vlm_prompts",
     "keyframes",
 }
-ALLOWED_INFORMATION_SOURCES = {"task_goal", "video_subgoal_list", "keyframes"}
+ALLOWED_INFORMATION_SOURCE_PROFILES = {
+    ("task_goal",),
+    ("task_goal", "keyframes"),
+    ("task_goal", "video_subgoal_list"),
+}
 FIRST_PLACEHOLDERS = {"{task_goal}", "{current_observations}"}
 FOLLOWUP_PLACEHOLDERS = {
     "{task_goal}",
@@ -91,32 +95,40 @@ def _load_json(path: Path) -> dict[str, Any]:
 
 
 def task_config_example_paths(task_name: str) -> tuple[Path, ...]:
-    if get_task_description(task_name).multi_keyframe_evidence is None:
-        return COMMON_EXAMPLE_PATHS
-    return (*COMMON_EXAMPLE_PATHS, MULTI_KEYFRAME_EXAMPLE_PATH)
+    get_task_description(task_name)
+    return PROFILE_EXAMPLE_PATHS
 
 
 def keyframe_evidence_constraint(task_name: str) -> str:
     description = get_task_description(task_name)
-    constraint = ["\n\nKeyframe policy limit for the current task"]
-    if description.multi_keyframe_evidence is None:
-        constraint.append(
-            "The task description provides no separate scene transition that justifies "
-            "multiple retained views. The keyframes list must be empty or contain exactly "
-            "one policy with capture_mode=single and frame_count=1."
-        )
-    else:
-        constraint.append(
-            f"Documented later change: {json.dumps(description.multi_keyframe_evidence)}. "
-            "Use multiple views only if this event requires them for a later decision. "
-            "For a demonstration event, use the video-derived list when it is sufficient."
-        )
+    constraint = ["\n\nInformation-source and keyframe check for the current task"]
+    constraint.append(
+        "Select one profile only: [\"task_goal\"], [\"task_goal\",\"keyframes\"], "
+        "or [\"task_goal\",\"video_subgoal_list\"]. Use keyframes when transient or "
+        "changing live visual evidence must survive beyond the ordinary observation window; "
+        "use video_subgoal_list when a demonstration determines the ordered plan or strategy."
+    )
+    constraint.append(
+        "If keyframes are selected, derive save_when from the current task description. "
+        "Preserve the necessary states on both sides of each information-changing transition. "
+        "Highlight appearing and disappearing and an unmask followed by remasking are explicit "
+        "examples of boundaries that normally require ordered before/during/after single policies. "
+        "Use a sequence only when the task describes continuous motion that must be tracked."
+    )
     if description.keyframe_reference_evidence is not None:
         constraint.append(
             f"Documented reference cue: {json.dumps(description.keyframe_reference_evidence)}. "
             "If saving the initial reference, use this cue in save_when, description_instruction, "
             "and both runtime prompts. Save the earliest supplied frame where the cue identifies "
             "the target, in the same call. Use the example for structure only."
+        )
+    if description.multi_keyframe_evidence is not None:
+        constraint.append(
+            f"Documented multi-state transition: "
+            f"{json.dumps(description.multi_keyframe_evidence)}. "
+            "When the keyframe profile applies, retain ordered evidence on the necessary "
+            "sides of this transition; do not collapse it to one reference frame. Derive "
+            "the exact save_when boundaries from the complete current task text."
         )
     constraint.append(
         "Before returning the JSON, match planning.information_sources to keyframes and the other "
@@ -264,9 +276,11 @@ def validate_task_config(
         not isinstance(sources, list)
         or not sources
         or len(sources) != len(set(sources))
-        or not set(sources) <= ALLOWED_INFORMATION_SOURCES
+        or tuple(sources) not in ALLOWED_INFORMATION_SOURCE_PROFILES
     ):
-        raise ValueError("planning.information_sources is invalid")
+        raise ValueError(
+            "planning.information_sources must select exactly one supported profile"
+        )
     if planning.get("task_goal_sufficient") != (sources == ["task_goal"]):
         raise ValueError("planning.task_goal_sufficient disagrees with sources")
     video_plan = planning.get("video_subgoal_list")
@@ -359,19 +373,9 @@ def validate_task_config(
             raise ValueError(f"keyframes[{index}] interval_unit must be frame")
         if policy.get("save_description") is not True:
             raise ValueError(f"keyframes[{index}] must save descriptions")
-    if enforce_keyframe_scene_evidence:
-        if task_name is None:
-            raise ValueError("task_name is required to check keyframe scene evidence")
-        evidence = get_task_description(task_name).multi_keyframe_evidence
-        if evidence is None and (
-            len(keyframes) > 1
-            or any(policy["capture_mode"] == "sequence" for policy in keyframes)
-        ):
-            raise ValueError(
-                "The current task provides no explicit later scene change justifying "
-                "multiple retained views. Return no keyframe policy or one single policy "
-                "with frame_count=1."
-            )
+    # Kept as a compatibility argument for callers. Scene-transition sufficiency is
+    # intentionally decided by the init VLM from the complete task description;
+    # validation checks the resulting schema and selected source profile only.
     uses_keyframes = bool(keyframes)
     first_expected = set(FIRST_PLACEHOLDERS)
     followup_expected = set(FOLLOWUP_PLACEHOLDERS)

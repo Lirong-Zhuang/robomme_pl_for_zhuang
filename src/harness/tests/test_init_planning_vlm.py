@@ -95,10 +95,10 @@ _REQUIRED_TOP_LEVEL_FIELDS = {
     "vlm_prompts",
     "keyframes",
 }
-_ALLOWED_INFORMATION_SOURCES = {
-    "task_goal",
-    "video_subgoal_list",
-    "keyframes",
+_ALLOWED_INFORMATION_SOURCE_PROFILES = {
+    ("task_goal",),
+    ("task_goal", "keyframes"),
+    ("task_goal", "video_subgoal_list"),
 }
 _FIRST_PLANNING_PLACEHOLDERS = {
     "{task_goal}",
@@ -280,9 +280,11 @@ def _validate_task_config(
         not isinstance(sources, list)
         or not sources
         or len(sources) != len(set(sources))
-        or not set(sources) <= _ALLOWED_INFORMATION_SOURCES
+        or tuple(sources) not in _ALLOWED_INFORMATION_SOURCE_PROFILES
     ):
-        raise ValueError("planning.information_sources is invalid")
+        raise ValueError(
+            "planning.information_sources must select exactly one supported profile"
+        )
     if planning.get("task_goal_sufficient") != (sources == ["task_goal"]):
         raise ValueError(
             "task_goal_sufficient must be true exactly when task_goal is the only source"

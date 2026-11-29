@@ -139,14 +139,14 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         self.assertIn("action_catalog.v2", user)
         self.assertIn("task_goal_only.json", user)
         self.assertIn("task_goal_plus_video_subgoal_list.json", user)
-        self.assertNotIn('task_goal_plus_keyframes.json">', user)
-        self.assertIn("task_goal_plus_keyframes_single_reference.json", user)
+        self.assertIn('task_goal_plus_keyframes.json">', user)
+        self.assertNotIn("task_goal_plus_keyframes_single_reference.json", user)
         self.assertNotIn("task_goal_plus_video_subgoal_list_and_keyframe.json", user)
         final_check = user.rsplit("</read_result>", 1)[1]
-        self.assertIn("explicit later scene transition", final_check)
-        self.assertIn("capture_mode=single and frame_count=1", final_check)
-        self.assertIn("must be empty or contain exactly one policy", final_check)
-        self.assertIn("the colored cubes are visible; the containers then return", final_check)
+        self.assertIn("exactly one of the three information-source profiles", final_check)
+        self.assertIn("highlight appearance/disappearance", final_check)
+        self.assertIn("unmask/remask transitions", final_check)
+        self.assertIn("unmasks the colored cubes", final_check)
         self.assertIn("each of vlm_prompts.first_planning and vlm_prompts.followup_planning", final_check)
         self.assertIn("arguments.grasp_reference", messages[0]["content"])
 
@@ -158,36 +158,36 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
             )
 
         user = messages[1]["content"]
-        self.assertEqual(user.count("<read_result path="), 6)
+        self.assertEqual(user.count("<read_result path="), 5)
         self.assertIn('task_goal_plus_keyframes.json">', user)
-        self.assertIn('"some containers swap positions"', user.rsplit("</read_result>", 1)[1])
+        self.assertIn("After unmasking, the colored cubes are clearly visible", user.rsplit("</read_result>", 1)[1])
 
-    def test_init_validation_requires_evidence_for_both_forms_of_multi_capture(self) -> None:
+    def test_init_validation_accepts_only_three_source_profiles(self) -> None:
         resources = Path(__file__).resolve().parents[1] / "resources"
         catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())
         examples = resources / "task_config_examples"
         config = json.loads((examples / "task_goal_plus_keyframes.json").read_text())
-        validate_task_config(
+        validated = validate_task_config(
             config, catalog, task_name="ButtonUnmaskSwap", enforce_keyframe_scene_evidence=True
         )
-        sequence = next(policy for policy in config["keyframes"] if policy["capture_mode"] == "sequence")
-        single = next(policy for policy in config["keyframes"] if policy["capture_mode"] == "single")
-        for policies in ([sequence], [single, dict(single, task_state_field="persistent_facts.keyframes.other")]):
-            with self.subTest(policies=policies), self.assertRaisesRegex(ValueError, "no explicit later scene change"):
-                validate_task_config(
-                    dict(config, keyframes=policies), catalog,
-                    task_name="ButtonUnmask", enforce_keyframe_scene_evidence=True,
-                )
+        self.assertEqual(len(validated["keyframes"]), 3)
+        self.assertIn("After unmasking", validated["keyframes"][1]["save_when"])
+
+        combined = json.loads(
+            (examples / "task_goal_plus_video_subgoal_list_and_keyframe.json").read_text()
+        )
+        with self.assertRaisesRegex(ValueError, "exactly one supported profile"):
+            validate_task_config(combined, catalog, task_name="VideoRepick")
 
     def test_generated_config_can_restore_a_missing_followup_input_template(self) -> None:
         resources = Path(__file__).resolve().parents[1] / "resources"
         catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())
-        config = json.loads((resources / "task_config_examples" / "task_goal_plus_keyframes_single_reference.json").read_text())
-        original = prepare_generated_task_config(config, catalog, task_name="PickHighlight")
+        config = json.loads((resources / "task_config_examples" / "task_goal_plus_keyframes.json").read_text())
+        original = prepare_generated_task_config(config, catalog, task_name="ButtonUnmaskSwap")
         self.assertEqual(original, config)
         del config["vlm_prompts"]["followup_planning"]["user_prompt_template"]
 
-        repaired = prepare_generated_task_config(config, catalog, task_name="PickHighlight")
+        repaired = prepare_generated_task_config(config, catalog, task_name="ButtonUnmaskSwap")
         template = repaired["vlm_prompts"]["followup_planning"]["user_prompt_template"]
         self.assertIn("{keyframe_policy}", template)
         self.assertIn("{saved_keyframe}", template)
@@ -238,88 +238,32 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
             )
         self.assertEqual(inputs["video_subgoal_list"], [pickup, placement])
 
-    def test_single_keyframe_reference_matches_runtime_contract(self) -> None:
+    def test_keyframe_profile_brackets_unmask_and_tracks_swap(self) -> None:
         resources = Path(__file__).resolve().parents[1] / "resources"
         catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())
-        path = resources / "task_config_examples" / "task_goal_plus_keyframes_single_reference.json"
-        config = validate_task_config(json.loads(path.read_text()), catalog, task_name="PickHighlight")
+        path = resources / "task_config_examples" / "task_goal_plus_keyframes.json"
+        config = validate_task_config(json.loads(path.read_text()), catalog, task_name="ButtonUnmaskSwap")
 
         self.assertEqual(config["planning"]["information_sources"], ["task_goal", "keyframes"])
-        self.assertEqual(len(config["keyframes"]), 1)
-        policy = config["keyframes"][0]
-        self.assertEqual(policy["capture_mode"], "single")
-        self.assertEqual(policy["frame_count"], 1)
-        self.assertIsNone(policy["stop_when"])
-        press = next(item for item in config["subgoals"] if item["subgoal_key"] == "press_button")
-        criteria = " ".join(press["acceptance"].values()).casefold()
-        self.assertIn("visible press cycle", criteria)
-        self.assertIn("gripper withdraws", criteria)
-        self.assertNotIn("highlight", criteria)
-        self.assertNotIn("disk", criteria)
-        followup = config["vlm_prompts"]["followup_planning"]
-        for prompt in followup.values():
-            self.assertIn("wrist process frames", prompt)
-            self.assertIn("withdrawal", prompt)
+        self.assertEqual(
+            [policy["capture_mode"] for policy in config["keyframes"]],
+            ["single", "single", "sequence"],
+        )
+        self.assertIn("Before unmasking", config["keyframes"][0]["save_when"])
+        self.assertIn("After unmasking", config["keyframes"][1]["save_when"])
+        self.assertIn("changing positions", config["keyframes"][2]["save_when"])
 
     def test_direct_prompt_version_is_distinct(self) -> None:
         self.assertTrue(DIRECT_INIT_PROMPT_VERSION.endswith("_direct_json_v1"))
 
-    def test_video_repick_example_retains_both_followup_sources(self) -> None:
+    def test_combined_video_and_keyframe_profile_is_rejected(self) -> None:
         resources = Path(__file__).resolve().parents[1] / "resources"
         catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())
         path = resources / "task_config_examples" / "task_goal_plus_video_subgoal_list_and_keyframe.json"
-        config = validate_task_config(json.loads(path.read_text()), catalog, task_name="VideoRepick")
-        sequence = [
-            {
-                "subgoal_key": item["subgoal_key"],
-                "subgoal": item["example"],
-                "arguments": arguments,
-            }
-            for item, arguments in zip(
-                config["subgoals"],
-                (
-                    {"identity": "the leftmost cube in the saved reference frame", "ordinal": "first"},
-                    {"ordinal": "first"},
-                    {},
-                ),
-                strict=True,
-            )
-        ]
-        with tempfile.TemporaryDirectory() as directory:
-            memory = TaskMemory(Path(directory), config, {item["name"] for item in catalog["actions"]})
-            memory.commit_first_plan(
-                task_goal="Pick up the demonstrated cube once, then press the stop button.",
-                planner_output={
-                    "subgoal_sequence": sequence,
-                    "next_subgoal_key": sequence[0]["subgoal_key"],
-                    "next_subgoal": sequence[0]["subgoal"],
-                    "arguments": sequence[0]["arguments"],
-                    "grounding": {
-                        "status": "ok",
-                        "image_ref": "current_front",
-                        "targets": {"object": {"point_xy": [80, 120], "color_hint": "green"}},
-                    },
-                    "keyframe_save": "current_front",
-                },
-            )
-            image_path = "/episode/call_0/current_front_overall.png"
-            memory.save_keyframe_selection(
-                keyframe_save="current_front",
-                observation_paths={"current_front": image_path},
-                description="Three green cubes in a row.",
-            )
-            inputs = memory.build_followup_inputs(
-                verification_parameters=config["verification"],
-                subgoal_start_observations=["start"],
-                recent_observations=["recent"],
-                current_observation="current",
-            )
-        self.assertEqual(inputs["video_subgoal_list"], sequence)
-        self.assertEqual(inputs["keyframe_policy"]["capture_mode"], "single")
-        self.assertEqual(inputs["saved_keyframe"]["image_path"], image_path)
-        self.assertEqual(inputs["saved_keyframe"]["description"], "Three green cubes in a row.")
+        with self.assertRaisesRegex(ValueError, "exactly one supported profile"):
+            validate_task_config(json.loads(path.read_text()), catalog, task_name="VideoRepick")
 
-    def test_init_prompt_allows_complementary_structural_examples(self) -> None:
+    def test_init_prompt_requires_one_information_source_profile(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             direct, _ = build_init_planning_messages(
                 task_name="VideoUnmask",
@@ -334,8 +278,9 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
 
         for messages in (direct, tool):
             self.assertIn("consult multiple structural examples as needed", messages[0]["content"])
-            self.assertIn("Use both only if omitting either leaves a gap", messages[0]["content"])
-        self.assertIn("use complementary structure from multiple examples", direct[1]["content"])
+            self.assertIn("Select exactly one of these three source profiles", messages[0]["content"])
+            self.assertIn("Do not combine keyframes and", messages[0]["content"])
+        self.assertIn("Choose exactly one of the three information-source profiles", direct[1]["content"])
 
     def test_tool_prompt_transport_remains_available(self) -> None:
         messages = build_task_init_messages(
