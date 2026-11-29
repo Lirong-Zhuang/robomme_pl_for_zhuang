@@ -21,7 +21,7 @@ from .task_description import get_task_description
 
 
 TASK_CONFIG_SCHEMA_VERSION = "task_config.v1"
-INIT_PROMPT_VERSION = "minimal_task_config_v36_explicit_scene_changes"
+INIT_PROMPT_VERSION = "minimal_task_config_v40_visible_button_press_cycle"
 DIRECT_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_direct_json_v1"
 
 
@@ -167,7 +167,7 @@ _WITHOUT_CONFIG_EXAMPLE_RESOURCE_INSTRUCTIONS = """Required resource-reading pro
 
 _WITH_CONFIG_EXAMPLE_DIRECT_RESOURCE_INSTRUCTIONS = """Embedded-resource procedure:
 1. The user message contains the complete action catalog, the task-config profile
-   index, and all candidate example JSON objects inside read_result elements. No
+   index, and the eligible example JSON objects inside read_result elements. No
    filesystem tool is available or required.
 2. Treat the action catalog as the sole authority for action names and action-to-
    subgoal mappings.
@@ -265,10 +265,12 @@ Critical context-inference task:
   and state which later decision needs the retained evidence. Multiple keyframes
   require a later scene change explicitly stated in the current task description
   or operational notes and evidence that must be retained at multiple times.
-  A shared trigger action does not justify copying a capture policy. If one reveal
-  frame is sufficient and the target correspondence remains stable, use a single
-  policy. Add ordered evidence when a later change makes that correspondence
-  impossible to recover from the single frame and ordinary observations.
+  A shared trigger action does not justify copying a capture policy. For an
+  occlusion, distinguish a cover lowering or returning into place from the cover
+  moving again after the target is hidden. If the current task only describes
+  the initial covering and the pre-cover view preserves identity, generate
+  exactly one single keyframe policy with frame_count=1. Only an explicitly
+  described later state change may justify additional policies or a sequence.
 - Use video_subgoal_list for necessary facts derived from the demonstration, and
   keyframes for necessary visual evidence from the demonstration or live execution.
   Use both only if omitting either leaves a gap. If a selected frame is already
@@ -301,8 +303,8 @@ Critical context-inference task:
   values for the current episode, including later grasps, and retain the
   reference in the locked list. Use it to match the target on later calls.
   When the object moves, locate it again from live evidence.
-- Use one single policy when one frame is sufficient. Add distinct single policies
-  or a sequence only when required evidence spans multiple times. Return an empty
+- Use one single policy when one frame is sufficient. Apply the explicit later
+  scene-change requirement above before adding multiple frames. Return an empty
   list when no frames are needed. keyframe_save selects at most one frame per call.
 - Before finalizing keyframe policies, check whether task_goal, all evidence those
   policies will retain, and ordinary later observations are jointly sufficient to

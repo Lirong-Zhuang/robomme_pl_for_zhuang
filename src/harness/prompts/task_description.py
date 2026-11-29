@@ -14,6 +14,16 @@ class TaskDescription:
     task_goal_examples: tuple[str, ...]
     object_roles: tuple[str, ...] = ()
     operational_notes: tuple[str, ...] = ()
+    keyframe_reference_evidence: str | None = None
+    multi_keyframe_evidence: str | None = None
+
+    def __post_init__(self) -> None:
+        source_text = (self.summary, *self.operational_notes)
+        for evidence in (self.keyframe_reference_evidence, self.multi_keyframe_evidence):
+            if evidence is not None and (
+                not evidence.strip() or not any(evidence in text for text in source_text)
+            ):
+                raise ValueError("Keyframe evidence must quote the task description")
 
     def to_prompt_text(self) -> str:
         """Return only the paper-style summary shown to the init-planning VLM."""
@@ -210,6 +220,9 @@ BUTTON_UNMASK_DESCRIPTION = TaskDescription(
             "container onto the table before attempting the next."
         ),
     ),
+    keyframe_reference_evidence=(
+        "the colored cubes are visible; the containers then return to the table and hide them"
+    ),
 )
 
 
@@ -284,6 +297,7 @@ VIDEO_UNMASK_SWAP_DESCRIPTION = TaskDescription(
             "pick the containers hiding the specified cubes in the requested order."
         ),
     ),
+    multi_keyframe_evidence="containers swap positions multiple times",
 )
 
 
@@ -331,16 +345,17 @@ BUTTON_UNMASK_SWAP_DESCRIPTION = TaskDescription(
             "the requested order when multiple pickups are required."
         ),
     ),
+    keyframe_reference_evidence="the colored cubes are visible; the containers then cover them",
+    multi_keyframe_evidence="some containers swap positions",
 )
 
 
 PICK_HIGHLIGHT_DESCRIPTION = TaskDescription(
     task_name="PickHighlight",
     summary=(
-        "The PickHighlight task evaluates short-term object memory. White disks "
-        "automatically mark specific cubes during an early episode window. The "
-        "robot must press the button once and then pick up the cubes identified "
-        "by the transient disks."
+        "The PickHighlight task evaluates short-term object memory. During a brief "
+        "window at the start of the episode, white disks mark the target cubes. "
+        "The robot must press the button once before picking up the marked cubes."
     ),
     task_goal_examples=(
         (
@@ -357,17 +372,19 @@ PICK_HIGHLIGHT_DESCRIPTION = TaskDescription(
     ),
     operational_notes=(
         (
-            "Button pressing: verify completion from visible button actuation. The "
-            "highlight window runs independently of the press and may end during "
-            "the motion. Once the press is confirmed, proceed using the available "
-            "process frames or saved evidence."
+            "Button pressing: verify a visible press cycle across the observations. "
+            "Use wrist process frames for the gripper's downward press at the "
+            "button, and later process or final frames for its withdrawal. A "
+            "confirmed press remains completed after the button returns to rest."
         ),
         (
-            "Highlighted-cube picking: retain the earliest clear overall frame "
-            "with white disks beneath the targets, even if the final frame has lost "
-            "them. Pick up each cube identified by that evidence at least once."
+            "Highlighted-cube picking: white disks follow the episode clock and "
+            "serve only to identify the pickup targets. Retain the earliest clear "
+            "overall frame with white disks beneath the targets, even if the final "
+            "frame has lost them. Pick up each identified cube at least once."
         ),
     ),
+    keyframe_reference_evidence="earliest clear overall frame with white disks beneath the targets",
 )
 
 

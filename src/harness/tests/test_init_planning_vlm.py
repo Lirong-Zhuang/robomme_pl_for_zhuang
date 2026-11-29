@@ -30,8 +30,11 @@ SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from harness.init_planning import EXAMPLE_PATHS as TASK_CONFIG_EXAMPLE_PATHS  # noqa: E402
 from harness.init_planning import EXAMPLES_INDEX_PATH as TASK_CONFIG_EXAMPLES_INDEX_PATH  # noqa: E402
+from harness.init_planning import KEYFRAME_EVIDENCE_FINAL_CHECK  # noqa: E402
+from harness.init_planning import keyframe_evidence_constraint  # noqa: E402
+from harness.init_planning import prepare_generated_task_config  # noqa: E402
+from harness.init_planning import task_config_example_paths  # noqa: E402
 from harness.prompts import build_task_init_messages  # noqa: E402
 from harness.vlm_client import AgenticVLMClient  # noqa: E402
 
@@ -178,7 +181,7 @@ def _build_direct_messages(
                 "</read_result>",
             )
         )
-        for path in TASK_CONFIG_EXAMPLE_PATHS:
+        for path in task_config_example_paths(TASK_NAME):
             resource_results.extend(
                 (
                     f"\n<read_result path={json.dumps(str(path.resolve()))}>",
@@ -189,6 +192,9 @@ def _build_direct_messages(
                 )
             )
     messages[1]["content"] += "\n".join(resource_results)
+    if config_examples_index is not None and config_examples is not None:
+        messages[1]["content"] += KEYFRAME_EVIDENCE_FINAL_CHECK
+    messages[1]["content"] += keyframe_evidence_constraint(TASK_NAME)
     image_placeholder_count = sum(
         message["content"].count("<image>") for message in messages
     )
@@ -481,12 +487,12 @@ def main() -> None:
         else None
     )
     config_examples = (
-        {path: _load_json_object(path) for path in TASK_CONFIG_EXAMPLE_PATHS}
+        {path: _load_json_object(path) for path in task_config_example_paths(TASK_NAME)}
         if USE_TASK_CONFIG_EXAMPLE
         else None
     )
-    if config_examples_index is not None:
-        for path in TASK_CONFIG_EXAMPLE_PATHS:
+    if config_examples_index is not None and config_examples is not None:
+        for path in config_examples:
             if path.name not in config_examples_index:
                 raise ValueError(
                     f"Profile index does not list candidate example: {path.name}"
@@ -519,6 +525,7 @@ def main() -> None:
             )
         )
         try:
+            config = prepare_generated_task_config(config, action_catalog, task_name=TASK_NAME)
             _validate_task_config(config, action_catalog)
         except (KeyError, TypeError, ValueError):
             print("VLM returned JSON, but task-config validation failed. Raw response:")
