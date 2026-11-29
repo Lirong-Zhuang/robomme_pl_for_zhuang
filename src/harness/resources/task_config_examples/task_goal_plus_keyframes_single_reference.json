@@ -38,9 +38,9 @@
       }
     },
     {
-      "subgoal_key": "pickup_cube",
-      "template": "pick up the {ordinal} highlighted {color} cube",
-      "example": "pick up the first highlighted red cube",
+      "subgoal_key": "pickup_highlighted_cube",
+      "template": "pick up the {ordinal} highlighted cube described as {identity}",
+      "example": "pick up the first highlighted cube described as the red cube at the back left",
       "action_name": "solve_pickup",
       "acceptance": {
         "completed": "The intended cube from the saved highlight keyframe is visibly held and lifted from the table.",
@@ -60,7 +60,16 @@
       }
     }
   ],
-  "object_roles": [],
+  "object_roles": [
+    {
+      "role": "button",
+      "identity": "The table button used for the required first action."
+    },
+    {
+      "role": "highlighted target cube",
+      "identity": "A colored cube marked by a white disk beneath it during the early episode window."
+    }
+  ],
   "task_notes": [
     "Before any horizontal or lateral motion with a grasped cube, first lift it to a visibly safe clearance above the table and confirm the lift to avoid collisions.",
     "The white disks appear automatically during the early episode. Use the saved highlight keyframe to resolve target identities. Verify button actuation independently of disk visibility.",
