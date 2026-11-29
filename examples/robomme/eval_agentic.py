@@ -54,6 +54,7 @@ from harness.grounding_prompt import render_grounding_prompt
 from harness.grounding_prompt import render_subgoal_arguments
 from harness.init_planning import ACTION_CATALOG_PATH
 from harness.init_planning import build_init_planning_messages
+from harness.init_planning import prepare_generated_task_config
 from harness.init_planning import validate_task_config
 from harness.prompts.init_prompt import DIRECT_INIT_PROMPT_VERSION
 from harness.task_memory import SubgoalResolver
@@ -1134,7 +1135,7 @@ def _generate_task_config(
 
     def validate(value: dict[str, Any], _attempt: int) -> None:
         nonlocal config
-        config = validate_task_config(value, catalog, task_name=task)
+        config = prepare_generated_task_config(value, catalog, task_name=task)
 
     attempt_trace: dict[str, Any] = {
         "task": task,

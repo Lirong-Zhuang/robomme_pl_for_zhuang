@@ -9,6 +9,7 @@ from harness.grounding_prompt import render_followup_output
 from harness.grounding_prompt import render_grounding_prompt
 from harness.grounding_prompt import render_subgoal_arguments
 from harness.init_planning import build_init_planning_messages
+from harness.init_planning import prepare_generated_task_config
 from harness.init_planning import validate_task_config
 from harness.prompts import build_task_init_messages
 from harness.prompts.init_prompt import DIRECT_INIT_PROMPT_VERSION
@@ -129,19 +130,69 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
     def test_direct_prompt_embeds_all_required_resources(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             messages, _ = build_init_planning_messages(
-                task_name="BinFill",
-                output_path=Path(directory) / "BinFill.json",
+                task_name="ButtonUnmask",
+                output_path=Path(directory) / "ButtonUnmask.json",
+            )
+
+        user = messages[1]["content"]
+        self.assertEqual(user.count("<read_result path="), 5)
+        self.assertIn("action_catalog.v2", user)
+        self.assertIn("task_goal_only.json", user)
+        self.assertIn("task_goal_plus_video_subgoal_list.json", user)
+        self.assertNotIn('task_goal_plus_keyframes.json">', user)
+        self.assertIn("task_goal_plus_keyframes_single_reference.json", user)
+        self.assertNotIn("task_goal_plus_video_subgoal_list_and_keyframe.json", user)
+        final_check = user.rsplit("</read_result>", 1)[1]
+        self.assertIn("explicit later scene transition", final_check)
+        self.assertIn("capture_mode=single and frame_count=1", final_check)
+        self.assertIn("must be empty or contain exactly one policy", final_check)
+        self.assertIn("the colored cubes are visible; the containers then return", final_check)
+        self.assertIn("each of vlm_prompts.first_planning and vlm_prompts.followup_planning", final_check)
+        self.assertIn("arguments.grasp_reference", messages[0]["content"])
+
+    def test_direct_prompt_includes_multi_keyframe_example_with_source_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            messages, _ = build_init_planning_messages(
+                task_name="ButtonUnmaskSwap",
+                output_path=Path(directory) / "ButtonUnmaskSwap.json",
             )
 
         user = messages[1]["content"]
         self.assertEqual(user.count("<read_result path="), 6)
-        self.assertIn("action_catalog.v2", user)
-        self.assertIn("task_goal_only.json", user)
-        self.assertIn("task_goal_plus_video_subgoal_list.json", user)
-        self.assertIn("task_goal_plus_keyframes.json", user)
-        self.assertIn("task_goal_plus_keyframes_single_reference.json", user)
-        self.assertNotIn("task_goal_plus_video_subgoal_list_and_keyframe.json", user)
-        self.assertIn("arguments.grasp_reference", messages[0]["content"])
+        self.assertIn('task_goal_plus_keyframes.json">', user)
+        self.assertIn('"some containers swap positions"', user.rsplit("</read_result>", 1)[1])
+
+    def test_init_validation_requires_evidence_for_both_forms_of_multi_capture(self) -> None:
+        resources = Path(__file__).resolve().parents[1] / "resources"
+        catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())
+        examples = resources / "task_config_examples"
+        config = json.loads((examples / "task_goal_plus_keyframes.json").read_text())
+        validate_task_config(
+            config, catalog, task_name="ButtonUnmaskSwap", enforce_keyframe_scene_evidence=True
+        )
+        sequence = next(policy for policy in config["keyframes"] if policy["capture_mode"] == "sequence")
+        single = next(policy for policy in config["keyframes"] if policy["capture_mode"] == "single")
+        for policies in ([sequence], [single, dict(single, task_state_field="persistent_facts.keyframes.other")]):
+            with self.subTest(policies=policies), self.assertRaisesRegex(ValueError, "no explicit later scene change"):
+                validate_task_config(
+                    dict(config, keyframes=policies), catalog,
+                    task_name="ButtonUnmask", enforce_keyframe_scene_evidence=True,
+                )
+
+    def test_generated_config_can_restore_a_missing_followup_input_template(self) -> None:
+        resources = Path(__file__).resolve().parents[1] / "resources"
+        catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())
+        config = json.loads((resources / "task_config_examples" / "task_goal_plus_keyframes_single_reference.json").read_text())
+        original = prepare_generated_task_config(config, catalog, task_name="PickHighlight")
+        self.assertEqual(original, config)
+        del config["vlm_prompts"]["followup_planning"]["user_prompt_template"]
+
+        repaired = prepare_generated_task_config(config, catalog, task_name="PickHighlight")
+        template = repaired["vlm_prompts"]["followup_planning"]["user_prompt_template"]
+        self.assertIn("{keyframe_policy}", template)
+        self.assertIn("{saved_keyframe}", template)
+        self.assertNotIn("{video_subgoal_list}", template)
+        self.assertEqual(repaired["keyframes"], original["keyframes"])
 
     def test_video_list_preserves_grasp_reference_separately_from_live_grounding(self) -> None:
         resources = Path(__file__).resolve().parents[1] / "resources"
@@ -201,9 +252,14 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         self.assertIsNone(policy["stop_when"])
         press = next(item for item in config["subgoals"] if item["subgoal_key"] == "press_button")
         criteria = " ".join(press["acceptance"].values()).casefold()
-        self.assertIn("visibly actuates the button", criteria)
+        self.assertIn("visible press cycle", criteria)
+        self.assertIn("gripper withdraws", criteria)
         self.assertNotIn("highlight", criteria)
         self.assertNotIn("disk", criteria)
+        followup = config["vlm_prompts"]["followup_planning"]
+        for prompt in followup.values():
+            self.assertIn("wrist process frames", prompt)
+            self.assertIn("withdrawal", prompt)
 
     def test_direct_prompt_version_is_distinct(self) -> None:
         self.assertTrue(DIRECT_INIT_PROMPT_VERSION.endswith("_direct_json_v1"))

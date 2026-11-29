@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .prompts import build_task_init_messages
+from .prompts import get_task_description
 from .prompts import VerificationDefaults
 from .task_memory import SubgoalResolver
 
@@ -30,14 +31,26 @@ EXAMPLES_INDEX_PATH = (
     / "task_config_examples"
     / "README.md"
 )
-EXAMPLE_PATHS = tuple(
+MULTI_KEYFRAME_EXAMPLE_PATH = EXAMPLES_INDEX_PATH.parent / "task_goal_plus_keyframes.json"
+COMMON_EXAMPLE_PATHS = tuple(
     EXAMPLES_INDEX_PATH.parent / filename
     for filename in (
         "task_goal_only.json",
         "task_goal_plus_video_subgoal_list.json",
         "task_goal_plus_keyframes_single_reference.json",
-        "task_goal_plus_keyframes.json",
     )
+)
+KEYFRAME_EVIDENCE_FINAL_CHECK = (
+    "\n\nFinal check for this task only\n"
+    "Read the current task description and operational notes again after reading the examples. "
+    "Find an explicit later scene transition in that current task text before adding multiple keyframes. "
+    "A cover returning to the table to hide a target is the initial covering event. "
+    "For a task that only describes this covering event and asks you to retrieve the target, "
+    "use exactly one pre-cover policy with capture_mode=single and frame_count=1 when a saved frame is needed. "
+    "Include a sequence only if the current task text separately describes what moves or changes "
+    "after the initial event and multiple times must be retained to resolve the target. "
+    "Apply the same restriction to capture conditions and ordering rules. "
+    "Return the complete task_config.v1 JSON."
 )
 REQUIRED_TOP_LEVEL_FIELDS = {
     "schema_version",
@@ -75,6 +88,42 @@ def _load_json(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"JSON resource must contain one object: {path}")
     return value
+
+
+def task_config_example_paths(task_name: str) -> tuple[Path, ...]:
+    if get_task_description(task_name).multi_keyframe_evidence is None:
+        return COMMON_EXAMPLE_PATHS
+    return (*COMMON_EXAMPLE_PATHS, MULTI_KEYFRAME_EXAMPLE_PATH)
+
+
+def keyframe_evidence_constraint(task_name: str) -> str:
+    description = get_task_description(task_name)
+    constraint = ["\n\nKeyframe policy limit for the current task"]
+    if description.multi_keyframe_evidence is None:
+        constraint.append(
+            "The task description provides no separate scene transition that justifies "
+            "multiple retained views. The keyframes list must be empty or contain exactly "
+            "one policy with capture_mode=single and frame_count=1."
+        )
+    else:
+        constraint.append(
+            f"Documented later change: {json.dumps(description.multi_keyframe_evidence)}. "
+            "Use multiple views only if this event requires them for a later decision. "
+            "For a demonstration event, use the video-derived list when it is sufficient."
+        )
+    if description.keyframe_reference_evidence is not None:
+        constraint.append(
+            f"Documented reference cue: {json.dumps(description.keyframe_reference_evidence)}. "
+            "If saving the initial reference, use this cue in save_when, description_instruction, "
+            "and both runtime prompts. Save the earliest supplied frame where the cue identifies "
+            "the target, in the same call. Use the example for structure only."
+        )
+    constraint.append(
+        "Before returning the JSON, match planning.information_sources to keyframes and the other "
+        "sources used. Include both system_prompt and user_prompt_template in each of "
+        "vlm_prompts.first_planning and vlm_prompts.followup_planning."
+    )
+    return "\n".join(constraint)
 
 
 def build_init_planning_messages(
@@ -117,7 +166,7 @@ def build_init_planning_messages(
                 "</read_result>",
             )
         )
-        for path in EXAMPLE_PATHS:
+        for path in task_config_example_paths(task_name):
             if path.name not in index_text:
                 raise ValueError(f"profile index does not list {path.name}")
             resources.extend(
@@ -130,9 +179,51 @@ def build_init_planning_messages(
                 )
             )
     messages[1]["content"] += "\n".join(resources)
+    if use_examples:
+        messages[1]["content"] += KEYFRAME_EVIDENCE_FINAL_CHECK
+    messages[1]["content"] += keyframe_evidence_constraint(task_name)
     if any("<image>" in message["content"] for message in messages):
         raise ValueError("init planning must not contain image placeholders")
     return messages, action_catalog
+
+
+def prepare_generated_task_config(
+    config: Mapping[str, Any], action_catalog: Mapping[str, Any], *, task_name: str
+) -> dict[str, Any]:
+    """Fill a missing input template using the runtime contract, then validate."""
+
+    prompts = config.get("vlm_prompts")
+    followup = prompts.get("followup_planning") if isinstance(prompts, Mapping) else None
+    if isinstance(followup, Mapping) and set(followup) == {"system_prompt"}:
+        planning = config.get("planning")
+        sources = planning.get("information_sources") if isinstance(planning, Mapping) else None
+        sections = ["Task goal\n{task_goal}"]
+        if isinstance(sources, list) and "video_subgoal_list" in sources:
+            sections.append("Locked video-derived planning reference\n{video_subgoal_list}")
+        if config.get("keyframes"):
+            sections.extend((
+                "Applicable capture policy and save condition\n{keyframe_policy}",
+                "Saved keyframe evidence for planning\n{saved_keyframe}",
+            ))
+        sections.extend((
+            "Previously completed subgoal texts\n{task_state}",
+            "Current subgoal\nKey: {current_subgoal_key}\nText: {current_subgoal}\n"
+            "Acceptance: {acceptance_criteria}\nVerification: {verification_parameters}",
+            "Pre-action baseline\n{subgoal_start_observations}",
+            "Chronological process observations, excluding the final frame\n{recent_observations}",
+            "Final post-action observation\n{current_observation}",
+            "Current subgoal sequence\n{current_subgoal_sequence}",
+            "Verify from the process and final observations together and describe the visible "
+            "outcome. Select the next active subgoal using the supplied evidence. Return the "
+            "JSON object required by the system prompt.",
+        ))
+        config = dict(config, vlm_prompts=dict(
+            prompts,
+            followup_planning=dict(followup, user_prompt_template="\n\n".join(sections)),
+        ))
+    return validate_task_config(
+        config, action_catalog, task_name=task_name, enforce_keyframe_scene_evidence=True
+    )
 
 
 def validate_task_config(
@@ -140,6 +231,7 @@ def validate_task_config(
     action_catalog: Mapping[str, Any],
     *,
     task_name: str | None = None,
+    enforce_keyframe_scene_evidence: bool = False,
 ) -> dict[str, Any]:
     """Validate the same runtime contracts exercised by the standalone test."""
 
@@ -203,13 +295,16 @@ def validate_task_config(
         "followup_planning",
     }:
         raise ValueError("vlm_prompts must define first_planning and followup_planning")
+    prompt_fields = {"system_prompt", "user_prompt_template"}
     for name in ("first_planning", "followup_planning"):
         prompt = prompts[name]
-        if not isinstance(prompt, Mapping) or set(prompt) != {
-            "system_prompt",
-            "user_prompt_template",
-        }:
-            raise ValueError(f"{name} prompt has invalid fields")
+        if not isinstance(prompt, Mapping):
+            raise ValueError(f"{name} must be an object with fields {sorted(prompt_fields)}")
+        if set(prompt) != prompt_fields:
+            raise ValueError(
+                f"{name} prompt fields mismatch: missing={sorted(prompt_fields - set(prompt))}, "
+                f"unexpected={sorted(set(prompt) - prompt_fields)}"
+            )
         text = "\n".join(str(value) for value in prompt.values()).casefold()
         for forbidden_term in (
             "grounding_backend",
@@ -264,6 +359,19 @@ def validate_task_config(
             raise ValueError(f"keyframes[{index}] interval_unit must be frame")
         if policy.get("save_description") is not True:
             raise ValueError(f"keyframes[{index}] must save descriptions")
+    if enforce_keyframe_scene_evidence:
+        if task_name is None:
+            raise ValueError("task_name is required to check keyframe scene evidence")
+        evidence = get_task_description(task_name).multi_keyframe_evidence
+        if evidence is None and (
+            len(keyframes) > 1
+            or any(policy["capture_mode"] == "sequence" for policy in keyframes)
+        ):
+            raise ValueError(
+                "The current task provides no explicit later scene change justifying "
+                "multiple retained views. Return no keyframe policy or one single policy "
+                "with frame_count=1."
+            )
     uses_keyframes = bool(keyframes)
     first_expected = set(FIRST_PLACEHOLDERS)
     followup_expected = set(FOLLOWUP_PLACEHOLDERS)

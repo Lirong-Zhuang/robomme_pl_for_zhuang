@@ -11,6 +11,11 @@ retained, rather than by task name:
 Use this index to infer the sources the current task needs, then consult the
 examples for structure. The examples are non-exhaustive. Use one if it covers the
 needed structure, or combine complementary patterns from multiple examples.
+The multi-frame example is available only when the current task description
+explicitly documents a separate scene transition relevant to matching the target
+across time. A cover returning to hide the target completes the initial covering
+event. For that event alone, save one reference as soon as it identifies the
+target, when a retained reference is needed.
 
 Each file is a worked structural and writing-style example. The init planner must
 still infer a new config for the current task; it must not copy an example as the
@@ -102,11 +107,12 @@ both conditions hold:
 
 Before choosing multiple frames, locate the sentence in the current task text
 that describes the later change. The examples show how to retain evidence for
-such events. A press, a temporary reveal, and a cover moving into place can
-each mark the time to save one frame. If a cover hides the target and the
-task text specifies no later change to the
-target-to-position correspondence, use one pre-cover `single` frame when it
-preserves that correspondence.
+such events. If a cover is lowered or returns to its original position over a
+target, that movement is part of the initial covering event. When the task text
+ends there, retain exactly one pre-cover `single` frame with `frame_count: 1`
+if the earlier identity must be remembered. An additional policy requires the
+current task text to explicitly describe a separate change after covering, such
+as an occluding object moving again or switching places with another one.
 
 For an active policy, select an eligible frame in the first planning call that
 receives one. Compare the chronological process frames and the final outcome
@@ -214,8 +220,10 @@ correspondence and its execution-start grasp reference in the ordered list.
 PickHighlight automatically displays white disks beneath target cubes during
 an early episode window. One `single` policy preserves the first supplied
 overall frame that clearly shows the disks and the cubes they mark. Verify the
-required button press by visible actuation. When the final frame has already
-lost the disks, save the matching process frame in the same call.
+button press from the downward press in the wrist process frames and the
+gripper's withdrawal in a later frame. The disks identify the pickup targets.
+When the final frame has lost the disks, save the matching process frame in
+the same call.
 
 ### `task_goal_plus_keyframes.json` — represented by ButtonUnmaskSwap
 
