@@ -337,11 +337,10 @@ BUTTON_UNMASK_SWAP_DESCRIPTION = TaskDescription(
 PICK_HIGHLIGHT_DESCRIPTION = TaskDescription(
     task_name="PickHighlight",
     summary=(
-        "The PickHighlight task evaluates the robot’s shortterm object memory. The "
-        "robot must press a button to briefly highlight specific cubes, memorize "
-        "the highlighted cubes, and then pick them up after the cues disappear. "
-        "This tests the robot’s ability to maintain a working memory of transient "
-        "object states."
+        "The PickHighlight task evaluates short-term object memory. White disks "
+        "automatically mark specific cubes during an early episode window. The "
+        "robot must press the button once and then pick up the cubes identified "
+        "by the transient disks."
     ),
     task_goal_examples=(
         (
@@ -351,21 +350,22 @@ PICK_HIGHLIGHT_DESCRIPTION = TaskDescription(
     ),
     object_roles=(
         (
-            "Object-role identities: the button triggers the transient reveal, and "
-            "the target objects are colored cubes identified by the white highlighted "
-            "areas that briefly appear on them."
+            "Object-role identities: the button is the required first interaction, "
+            "and the target objects are the colored cubes marked by white disks "
+            "beneath them in early observations."
         ),
     ),
     operational_notes=(
         (
-            "Button pressing: first press the button. During the press, the specified "
-            "cubes are briefly highlighted with a white visual indicator for a fixed "
-            "number of timesteps."
+            "Button pressing: verify completion from visible button actuation. The "
+            "highlight window runs independently of the press and may end during "
+            "the motion. Once the press is confirmed, proceed using the available "
+            "process frames or saved evidence."
         ),
         (
-            "Highlighted-cube picking: identify and pick up every cube highlighted "
-            "during this window. If multiple cubes are specified, each must be picked "
-            "up at least once."
+            "Highlighted-cube picking: retain the earliest clear overall frame "
+            "with white disks beneath the targets, even if the final frame has lost "
+            "them. Pick up each cube identified by that evidence at least once."
         ),
     ),
 )

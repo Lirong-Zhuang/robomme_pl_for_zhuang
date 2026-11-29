@@ -7,6 +7,9 @@ import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from .grounding.color_hints import RGB_PROTOTYPES
+from .task_memory import SubgoalResolver
+
 
 def coordinate_instruction(space: str) -> str:
     if space == "normalized_1000":
@@ -23,7 +26,7 @@ def grasp_requirements(contract: Mapping[str, Any]) -> str:
         if colors:
             color = "/".join(colors)
         elif target["color_hint"] == "required":
-            color = "visible color"
+            color = "/".join(sorted(RGB_PROTOTYPES))
         else:
             color = "null"
         roles.append(f"{target['role']}: {target['point_semantics']}; color_hint={color}")
@@ -56,7 +59,7 @@ def render_grounding_prompt(
             target["role"]: {
                 "point_xy": ["x", "y"],
                 "color_hint": (
-                    (target.get("allowed_colors") or ["visible_color"])[0]
+                    (target.get("allowed_colors") or ["green"])[0]
                     if target["color_hint"] == "required" else None
                 ),
             }
@@ -84,6 +87,21 @@ def render_grounding_prompt(
         # Keep the phase instructions of a legacy prompt with a nonstandard heading.
         return f"{system_prompt.rstrip()}\n\n{block}\nUse this grounding block for the response."
     return f"{system_prompt[:section.start()].rstrip()}\n\n{block}\n\n{following[output.start():]}"
+
+
+def render_subgoal_arguments(resolver: SubgoalResolver, *, first_plan: bool) -> str:
+    lines = [
+        "Subgoal arguments",
+        'Use exactly the listed keys in each "arguments" object. Use {} for an empty list.',
+        "Infer semantic values from the supplied evidence. Put current-image coordinates in grounding.",
+    ]
+    if first_plan:
+        lines.append("Apply this to every subgoal_sequence entry and to its selected first entry.")
+    else:
+        lines.append("Apply this to the selected next subgoal. For STOP use arguments={}.")
+    for key in resolver.keys:
+        lines.append(f"- {key}: {json.dumps(resolver.argument_names(key))}")
+    return "\n".join(lines)
 
 
 def render_followup_output(

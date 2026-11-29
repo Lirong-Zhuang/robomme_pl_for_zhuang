@@ -15,6 +15,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from .color_hints import RGB_PROTOTYPES
+from .color_hints import normalize_color_hint
+
 
 _ROLE_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 _GROUNDING_STATUSES = {"ok", "ambiguous", "not_required"}
@@ -309,6 +312,12 @@ class GroundingContractRegistry:
             if color_policy == "required" and color_hint is None:
                 raise ValueError(f"grounding role {role!r} requires a color_hint")
             allowed_colors = expected[role].get("allowed_colors")
+            if (
+                allowed_colors is None
+                and color_policy == "required"
+                and expected[role].get("segmentation_profile")
+            ):
+                allowed_colors = sorted(RGB_PROTOTYPES)
             if allowed_colors is not None:
                 if (
                     not isinstance(allowed_colors, list)
@@ -325,9 +334,7 @@ class GroundingContractRegistry:
                     color.strip().lower() for color in allowed_colors
                 }
                 normalized_color = (
-                    color_hint.strip().lower()
-                    if isinstance(color_hint, str)
-                    else None
+                    normalize_color_hint(color_hint) if color_hint is not None else None
                 )
                 if normalized_color not in normalized_allowed:
                     raise ValueError(

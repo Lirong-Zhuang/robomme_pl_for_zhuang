@@ -51,10 +51,12 @@ from harness.grounding_prompt import coordinate_instruction
 from harness.grounding_prompt import grasp_requirements
 from harness.grounding_prompt import render_followup_output
 from harness.grounding_prompt import render_grounding_prompt
+from harness.grounding_prompt import render_subgoal_arguments
 from harness.init_planning import ACTION_CATALOG_PATH
 from harness.init_planning import build_init_planning_messages
 from harness.init_planning import validate_task_config
 from harness.prompts.init_prompt import DIRECT_INIT_PROMPT_VERSION
+from harness.task_memory import SubgoalResolver
 from harness.task_memory import TaskMemory
 from harness.vlm_client import AgenticVLMClient
 from oracle_plus.action_runtime import OraclePlusPlannerRuntime
@@ -349,12 +351,29 @@ def _append_vlm_developer_call(
     simulator_frame: int,
     planner_inputs: Mapping[str, Any],
     attempt: Mapping[str, Any],
+    task_config: Mapping[str, Any] | None = None,
 ) -> None:
     """Write the intentionally minimal, human-readable per-request VLM log."""
+
+    first_call_config = {}
+    if not calls and task_config is not None:
+        first_call_config = {
+            "information_sources": task_config["planning"]["information_sources"],
+            "keyframes": [
+                {
+                    "capture_mode": policy["capture_mode"],
+                    "save_when": policy["save_when"],
+                    "stop_when": policy.get("stop_when"),
+                    "frame_count": policy["frame_count"],
+                }
+                for policy in task_config["keyframes"]
+            ],
+        }
 
     calls.append(
         {
             "phase": attempt.get("phase", "planning"),
+            **first_call_config,
             "frames": {
                 "current_simulator_frame": simulator_frame,
                 "observation_ids": _observation_ids(planner_inputs),
@@ -644,12 +663,14 @@ def _build_planner_messages(
     inputs: Mapping[str, Any],
     point_coordinate_space: str,
     contracts: GroundingContractRegistry,
+    resolver: SubgoalResolver,
 ) -> tuple[list[dict[str, str]], list[str]]:
     prompt = task_config["vlm_prompts"][prompt_name]
     template = prompt["user_prompt_template"]
     rendered: dict[str, str] = {}
     image_paths: list[str] = []
     formatter = string.Formatter()
+    retained_keyframes = inputs.get("retained_keyframes")
     for _, field_name, _, _ in formatter.parse(template):
         if field_name is None:
             continue
@@ -657,6 +678,12 @@ def _build_planner_messages(
             raise ValueError(f"planner input is missing {field_name!r}")
         rendered[field_name] = _render_value(inputs[field_name])
         image_paths.extend(_collect_images(inputs[field_name]))
+        if field_name == "saved_keyframe" and retained_keyframes:
+            rendered[field_name] += (
+                "\n\nSaved evidence from other keyframe policies\n"
+                + _render_value(retained_keyframes)
+            )
+            image_paths.extend(_collect_images(retained_keyframes))
     user_prompt = template.format_map(rendered)
     placeholder_count = user_prompt.count("<image>")
     if placeholder_count != len(image_paths):
@@ -667,7 +694,26 @@ def _build_planner_messages(
     system_prompt = render_grounding_prompt(
         prompt["system_prompt"], task_config["subgoals"], contracts.contract, point_coordinate_space
     )
-    if prompt_name == "followup_planning":
+    first_plan = prompt_name == "first_planning"
+    system_prompt += "\n\n" + render_subgoal_arguments(resolver, first_plan=first_plan)
+    if "keyframe_policy" in inputs:
+        system_prompt += (
+            "\n\nUse the labeled keyframes from all supplied policies for planning. "
+            "Each label identifies when that image was captured relative to execution. "
+            "A transient cue shown in an earlier keyframe still counts as observed "
+            "after it disappears from the current view. "
+            "Apply keyframe_save only to the current keyframe_policy. "
+            "Set keyframe_save to one supplied observation ID string or JSON null. "
+            "Return keyframe_save=null when capture_available is false."
+        )
+    if first_plan:
+        video_config = task_config.get("planning", {}).get("video_subgoal_list")
+        if isinstance(video_config, Mapping) and video_config.get("description_instruction"):
+            system_prompt += (
+                "\n\nEvidence to retain in the ordered video-derived list\n"
+                + video_config["description_instruction"]
+            )
+    else:
         system_prompt += "\n\n" + render_followup_output(
             task_config["subgoals"], contracts.contract, uses_keyframes=bool(task_config.get("keyframes")),
         )
@@ -700,6 +746,44 @@ def _observation_path_map(values: list[dict[str, Any]]) -> dict[str, str]:
         item["observation_id"]: item["overall"]["image_path"]
         for item in values
     }
+
+
+def _keyframe_capture_context(
+    observation_id: str | None,
+    *,
+    planning_call: int,
+    executed_subgoal_key: str | None = None,
+) -> str | None:
+    if observation_id is None:
+        return None
+    if executed_subgoal_key is None:
+        when = (
+            "at the start of execution, before any action"
+            if observation_id == "current_front" else "during the demonstration"
+        )
+    elif observation_id == "subgoal_start_front":
+        when = f"before execution of subgoal {executed_subgoal_key}"
+    elif observation_id == "current_front":
+        when = f"at the end of subgoal execution {executed_subgoal_key}"
+    else:
+        when = f"during execution of subgoal {executed_subgoal_key}"
+    return f"{when} (selected in planning call {planning_call})"
+
+
+def _validate_keyframe_candidate(
+    output: Mapping[str, Any],
+    policy: Mapping[str, Any],
+    observation_paths: Mapping[str, str],
+) -> None:
+    selected = output.get("keyframe_save")
+    if (
+        isinstance(selected, str)
+        and policy.get("capture_available")
+        and selected not in observation_paths
+    ):
+        raise ValueError(
+            f"keyframe_save must be one of {list(observation_paths)} or null; got {selected!r}"
+        )
 
 
 def _validate_next_grounding(
@@ -762,7 +846,7 @@ def _grasp_repair(
             key: inputs[key]
             for key in (
                 "task_goal", "current_observations", "subgoal_start_observations", "recent_observations",
-                "current_observation", "saved_keyframe", "video_subgoal_list",
+                "current_observation", "saved_keyframe", "retained_keyframes", "video_subgoal_list",
             )
             if key in inputs
         }
@@ -829,16 +913,20 @@ def _infer_and_commit(
     episode_deadline: float | None = None,
 ) -> tuple[dict[str, Any], str, float, float]:
     last_error: Exception | None = None
+    rejected_output: dict[str, Any] | None = None
     attempt = 0
     while attempt < attempts:
         attempt += 1
         request_messages = [dict(message) for message in messages]
         if last_error is not None:
-            request_messages[-1]["content"] += (
+            correction = (
                 "\n\nYour previous JSON was rejected by the trusted harness: "
-                f"{type(last_error).__name__}: {last_error}. Return a corrected "
-                "complete JSON object only."
+                f"{type(last_error).__name__}: {last_error}.\n"
+                f"Rejected response data: {_render_value(rejected_output)}\n"
+                "Correct the rejected fields using the supplied evidence and field rules. "
+                "Return the complete JSON object only."
             )
+            request_messages[-1]["content"] += correction.replace("<image>", r"\u003cimage>")
         request_timeout = (
             _remaining_episode_seconds(episode_deadline)
             if episode_deadline is not None
@@ -881,6 +969,7 @@ def _infer_and_commit(
             if attempt == attempts or (type(last_error) is type(error) and str(last_error) == str(error)):
                 raise
             last_error = error
+            rejected_output = output
         else:
             if attempt_callback is not None:
                 attempt_callback(
@@ -1388,6 +1477,7 @@ def run_episode(
             inputs=first_inputs,
             point_coordinate_space=args.vlm_point_coordinate_space,
             contracts=contracts,
+            resolver=memory.resolver,
         )
         image_shape = initial_pairs[-1][0].shape[:2]
         if image_shape != VLM_GROUNDING_IMAGE_SHAPE:
@@ -1396,8 +1486,11 @@ def run_episode(
                 f"but the runtime produced {image_shape}"
             )
 
+        initial_paths = _observation_path_map(initial_observations)
+
         def commit_first(output: dict[str, Any], _attempt: int) -> None:
             _canonicalize_planner_subgoals(memory, output, first_plan=True)
+            _validate_keyframe_candidate(output, first_inputs.get("keyframe_policy", {}), initial_paths)
             _validate_next_grounding(
                 memory,
                 contracts,
@@ -1419,6 +1512,7 @@ def run_episode(
                 simulator_frame=first_call_frame,
                 planner_inputs=first_inputs,
                 attempt=attempt,
+                task_config=task_config,
             )
 
         repair_first_grasp = _grasp_repair(
@@ -1471,9 +1565,10 @@ def run_episode(
                 description = None
             memory.save_keyframe_selection(
                 keyframe_save=selected_id,
-                observation_paths=_observation_path_map(initial_observations),
+                observation_paths=initial_paths,
                 description=description,
                 policy_index=policy_index,
+                capture_context=_keyframe_capture_context(selected_id, planning_call=0),
             )
         _write_information_source_artifacts(memory, source_dir)
         first_resolution = _decision_summary(memory, first_output)
@@ -1689,10 +1784,18 @@ def run_episode(
                 inputs=follow_inputs,
                 point_coordinate_space=args.vlm_point_coordinate_space,
                 contracts=contracts,
+                resolver=memory.resolver,
+            )
+
+            followup_paths = _observation_path_map(
+                [start_observation, *sliding_observations, current_observation]
             )
 
             def commit_followup(output: dict[str, Any], _attempt: int) -> None:
                 _canonicalize_planner_subgoals(memory, output, first_plan=False)
+                _validate_keyframe_candidate(
+                    output, follow_inputs.get("keyframe_policy", {}), followup_paths,
+                )
                 if (
                     execution["action_name"] in NON_REPEATABLE_RELEASE_ACTIONS
                     and output.get("status") == "incomplete"
@@ -1741,20 +1844,20 @@ def run_episode(
                 episode_deadline=episode_deadline,
             )
             if memory.uses_keyframes:
-                candidates = [
-                    start_observation,
-                    *sliding_observations,
-                    current_observation,
-                ]
                 memory.save_keyframe_selection(
                     keyframe_save=output.get("keyframe_save"),
-                    observation_paths=_observation_path_map(candidates),
+                    observation_paths=followup_paths,
                     description=(
                         output.get("description")
                         if output.get("keyframe_save") is not None
                         else None
                     ),
                     policy_index=policy_index,
+                    capture_context=_keyframe_capture_context(
+                        output.get("keyframe_save"),
+                        planning_call=decision_index,
+                        executed_subgoal_key=execution["subgoal_key"],
+                    ),
                 )
             _write_information_source_artifacts(memory, source_dir)
             resolution = _decision_summary(memory, output)

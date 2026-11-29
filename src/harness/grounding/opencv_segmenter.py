@@ -9,44 +9,15 @@ from typing import Any
 import cv2
 import numpy as np
 
+from .color_hints import RGB_PROTOTYPES
+from .color_hints import normalize_color_hint
 from .types import CameraFrame
 from .types import SegmentationResult
 
 
-RGB_PROTOTYPES = {
-    "red": (220, 45, 45),
-    "green": (45, 180, 70),
-    "blue": (45, 90, 220),
-    "yellow": (235, 210, 40),
-    "orange": (235, 130, 35),
-    "purple": (145, 65, 190),
-    "cyan": (40, 190, 200),
-    "magenta": (210, 55, 175),
-    "white": (235, 235, 235),
-    "black": (25, 25, 25),
-}
 REFERENCE_IMAGE_RESOLUTION = 256
 _REFERENCE_SEED_SEPARATION_PX = 15
-_COLOR_ALIASES = {
-    "红": "red",
-    "红色": "red",
-    "绿": "green",
-    "绿色": "green",
-    "蓝": "blue",
-    "蓝色": "blue",
-    "黄": "yellow",
-    "黄色": "yellow",
-    "橙": "orange",
-    "橙色": "orange",
-    "紫": "purple",
-    "紫色": "purple",
-    "青": "cyan",
-    "青色": "cyan",
-    "白": "white",
-    "白色": "white",
-    "黑": "black",
-    "黑色": "black",
-}
+
 
 
 @dataclass(frozen=True)
@@ -279,8 +250,7 @@ class OpenCVSegmenter:
         profile_name: str,
         profile: SegmentationProfile,
     ) -> SegmentationResult:
-        requested_color = color_hint.strip().lower()
-        normalized_color = _COLOR_ALIASES.get(requested_color, requested_color)
+        normalized_color = normalize_color_hint(color_hint)
         if normalized_color not in RGB_PROTOTYPES:
             raise ValueError(
                 f"unsupported color_hint {color_hint!r}; expected one of "

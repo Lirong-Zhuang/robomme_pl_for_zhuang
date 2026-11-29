@@ -1,23 +1,22 @@
 # Task-config examples organized by information source
 
-The active example set contains three complete `task_config.v1` examples. They are
-named by the information sources needed to turn an episode task goal into a
-concrete, ordered subgoal sequence, rather than by task name:
+The active `task_config.v1` examples are named by how evidence is acquired and
+retained, rather than by task name:
 
 - `task_goal_only.json`
 - `task_goal_plus_video_subgoal_list.json`
-- `task_goal_plus_keyframes.json`
+- `task_goal_plus_keyframes_single_reference.json` for one saved frame
+- `task_goal_plus_keyframes.json` for evidence that spans multiple events
 
-The init prompt receives the path to this Markdown file, not a preselected JSON
-path. The init-planning VLM must read this index first, apply the source-profile
-selection rule below to the current task, and then read exactly one sibling JSON
-example for the selected profile.
+Use this index to infer the sources the current task needs, then consult the
+examples for structure. The examples are non-exhaustive. Use one if it covers the
+needed structure, or combine complementary patterns from multiple examples.
 
 Each file is a worked structural and writing-style example. The init planner must
 still infer a new config for the current task; it must not copy an example as the
 current task's config or treat an example as an episode plan. An example must not
 contain a concrete episode goal, current observations, or generated runtime state.
-The represented tasks merely demonstrate three metadata-acquisition patterns. When
+The represented tasks illustrate several metadata-acquisition patterns. When
 the current task is a different task, every task-specific subgoal, action mapping,
 argument, ordering rule, acceptance criterion, object role, note, keyframe event,
 and runtime prompt must be generated anew from the current task inputs. Renaming an
@@ -29,8 +28,9 @@ Every example uses the same two-prompt runtime interface:
   verification. It builds the concrete sequence currently inferable from the
   available sources and returns its first `next_subgoal_key`, instantiated subgoal
   text, arguments, and a separate `grounding` object for that selected action.
-  Every sequence entry uses only the same three semantic fields; image coordinates
-  never enter the reusable sequence.
+  Every sequence entry uses the same three fields. For a grasp in a video-derived
+  list, its arguments include a `grasp_reference` with the target's coordinates
+  and visible color in the execution-start overall image.
 - `followup_planning` is called after a subgoal execution attempt. In one response
   it verifies the current subgoal as `completed`, `incomplete`, or `failed`, gives
   concise observable evidence, and selects the next key, text, arguments, and
@@ -42,6 +42,10 @@ color policy, and coordinate convention from the action catalog and runner setti
 Points mark grasp centers on `current_front`. Other actions use `not_required`;
 the executor reads any needed non-grasp geometry from the simulator. The model
 still selects the action, target identity, and semantic arguments such as side.
+Each stored grasp reference identifies its frame as `execution_start_overall`
+and uses `normalized_1000` coordinates. It stays fixed in the ordered list.
+Match it to live evidence before grounding the current grasp; a moved target
+needs a new live point while its original reference remains in the list.
 
 Each top-level subgoal has a unique stable `subgoal_key`. The VLM never outputs an
 action name. The harness resolves `subgoal_key` to the task config's trusted action
@@ -85,15 +89,33 @@ that ID against the loop's trusted ID-to-image-path mapping and stores the resol
 image reference at the configured `task_state_field`. It never accepts a VLM-invented
 path and does not copy or move the underlying image file.
 
-Keyframe policies are not required to be minimal. Generate every justified policy
-needed to preserve task-relevant information across all later environment changes.
-Before finalizing them, check that `task_goal`, the retained evidence, and ordinary
-later observations can jointly recover every target identity and cross-time
-correspondence needed by later planning. A pre-change snapshot is insufficient when
-visually similar objects subsequently move or swap; use a sequence policy or
-additional event policies that preserve the identity transformation.
+Use multiple keyframes (a `sequence` or several `single` policies) only when
+both conditions hold:
 
-`capture_mode: "single"` uses `frame_count: 1` and stops after one save.
+1. The current task description or supplied operational notes explicitly state
+   that the scene undergoes a distinct later change after the initial reference
+   is available, such as visually similar objects swapping positions after
+   targets have been covered.
+2. Evidence at multiple times is needed to recover the target correspondence
+   or make a later decision. One reference frame and ordinary observations
+   are insufficient.
+
+Before choosing multiple frames, locate the sentence in the current task text
+that describes the later change. The examples show how to retain evidence for
+such events. A press, a temporary reveal, and a cover moving into place can
+each mark the time to save one frame. If a cover hides the target and the
+task text specifies no later change to the
+target-to-position correspondence, use one pre-cover `single` frame when it
+preserves that correspondence.
+
+For an active policy, select an eligible frame in the first planning call that
+receives one. Compare the chronological process frames and the final outcome
+against `save_when`. When a transient cue disappears in the final image, select
+the earlier matching process frame in that same call. For single capture, choose
+the earliest supplied frame that satisfies the full condition.
+
+Multiple keyframe policies can coexist in one episode. Each
+`capture_mode: "single"` policy uses `frame_count: 1` and stops after one save.
 `capture_mode: "sequence"` uses `frame_count` greater than one as a safety upper
 bound, requires an observable `stop_when`, and may append one matching observation
 on each planning call until `stop_when` is satisfied or the upper bound is reached.
@@ -108,11 +130,14 @@ this runtime object directly from the applicable `task_config.keyframes[index]`
 entry and adds a `task_config_ref` such as `task_config.keyframes[0]`. Consequently,
 the exact `save_when`, view, capture, description, and destination settings are
 visible in every relevant user message without relying on a system-prompt paraphrase.
+The runtime marks whether that policy can still accept a save. Once full, further
+save requests are logged and ignored without interrupting execution.
 They additionally receive `{saved_keyframe}` explicitly: `null` before capture. A
 single policy then receives one retained image-placeholder reference, trusted image
 path, observation ID, and description. A sequence policy receives its ordered saved
 observations and descriptions together with `saved_count`, the frame-count upper
-bound, and the stop condition. Video-list configs similarly receive the locked ordered list as
+bound, and the stop condition. Saved evidence from other policies is supplied
+alongside that input when available. Video-list configs similarly receive the locked ordered list as
 `{video_subgoal_list}` on every follow-up call. Their system prompts mark these
 objects, together with `task_goal`, as mandatory subgoal-planning references.
 
@@ -124,11 +149,11 @@ jq -r '.vlm_prompts.first_planning.system_prompt' \
   src/harness/resources/task_config_examples/task_goal_only.json
 ```
 
-## Source-profile selection rule
+## Inferring sources and choosing a reference example
 
-Before choosing an example, determine whether a future concrete `task_goal`, in the
-format illustrated by the representative task-goal examples, contains enough
-information to uniquely construct every concrete subgoal. Test all of the following:
+Determine whether a future concrete `task_goal`, in the format illustrated by the
+representative task-goal examples, contains enough information to uniquely
+construct every concrete subgoal. Test all of the following:
 
 - the required `subgoal_key` or semantic subgoal type;
 - its trusted action mapping;
@@ -144,21 +169,19 @@ or correspondence is missing metadata when it cannot be recovered from the curre
 goal and current observations alone, for example which visually similar container
 previously covered a requested cube.
 
-1. Choose `task_goal_only.json` when `task_goal`, together with ordinary current
-   observations for live localization, uniquely supplies every item above.
-2. Choose `task_goal_plus_video_subgoal_list.json` when an initial demonstration
-   video supplies any persistent fact that the text goal leaves unspecified, such
-   as strategy, subgoal order or count, argument values, target identities, or
-   cross-time object correspondences. Encode those facts in the concrete ordered
-   subgoal list and retain that list for later planning calls.
-3. Choose `task_goal_plus_keyframes.json` when task-relevant visual information
-   needed for any item above appears transiently during execution, is not recoverable
-   from `task_goal` and later observations, and must be captured before it disappears
-   for later planning or verification.
+1. Use `task_goal` alone when it and ordinary current observations for live
+   localization uniquely supply every item above.
+2. Include `video_subgoal_list` when a demonstration supplies a necessary fact
+   unavailable from the goal, ordinary runtime observations, or other retained
+   sources. Examples include the strategy, subgoal order, and target identity.
+   Encode those facts in the ordered subgoal list for later calls.
+3. Include `keyframes` when a frame from the initial demonstration or live execution
+   preserves task-relevant visual evidence needed later for planning or verification.
 
-Do not select an additional source merely because the task mentions video, memory,
-or visual observations. Select it only when omitting that source would leave the
-planner unable to construct the correct concrete subgoal sequence.
+For each proposed source, ask which required decision would lack evidence if
+that source were omitted. Combine sources only when each fills a gap.
+Consult complementary examples when needed, and derive the plan and capture
+conditions from the current task.
 
 ## Why the current examples use these profiles
 
@@ -177,12 +200,22 @@ does not say whether that manner was tool hooking, closed-gripper pushing, or
 pick-and-place. This missing choice changes both the action names and the ordered
 subgoals. The planner must therefore inspect the initial demonstration, extract one
 ordered strategy-specific subgoal list, and retain that list for execution.
+Its grasp steps store a `grasp_reference` per target with the execution-start
+grasp center and observed color. The first planner predicts these for all
+planned grasps. The follow-up planner uses the saved reference to locate the
+correct target in its current view.
 
-Video-derived metadata need not change the action type or order to require this
-profile. For example, VideoUnmask already implies a pickup/put-down structure, but
-the initial demonstration supplies the container-to-cube correspondence needed to
-instantiate each pickup with the correct target container. That correspondence must
-therefore be encoded in and retained with the video-derived subgoal list.
+The demonstration may also determine which visible instance to grasp when the
+goal already gives the action order. In that case retain each demonstrated
+correspondence and its execution-start grasp reference in the ordered list.
+
+### `task_goal_plus_keyframes_single_reference.json` — represented by PickHighlight
+
+PickHighlight automatically displays white disks beneath target cubes during
+an early episode window. One `single` policy preserves the first supplied
+overall frame that clearly shows the disks and the cubes they mark. Verify the
+required button press by visible actuation. When the final frame has already
+lost the disks, save the matching process frame in the same call.
 
 ### `task_goal_plus_keyframes.json` — represented by ButtonUnmaskSwap
 
@@ -193,13 +226,13 @@ propagate each initial identity to its final container position. The worked conf
 therefore demonstrates both a single policy and a sequence policy under the same
 `task_goal + keyframes` source profile.
 
-The represented config demonstrates the full transport mechanism, not a mandatory
-policy count. A new task retains only the policies justified by its own
-information-loss process: one sufficient transient state may use only a single
-policy, while later identity-changing motion may additionally require a sequence or
-other event policies.
+Apply both conditions above before transferring this sequence pattern. The
+relevant change is the explicitly described relocation of the already covered
+targets. Capture the initial reference before the cover hides the target.
+For the later relocation, retain matching process frames as soon
+as the motion is visible and preserve the first settled frame as the sequence end.
 
 These files are also gold/reference outputs and end-to-end smoke-test fixtures. For
-an inference experiment, select an example by source profile rather than by matching
-the current task name, or use the no-example prompt variant with
+an inference experiment, select a structural example based on the needed evidence
+and how it is passed to the planner, or use the no-example prompt variant with
 `use_task_config_example=False`.

@@ -35,6 +35,7 @@ EXAMPLE_PATHS = tuple(
     for filename in (
         "task_goal_only.json",
         "task_goal_plus_video_subgoal_list.json",
+        "task_goal_plus_keyframes_single_reference.json",
         "task_goal_plus_keyframes.json",
     )
 )
@@ -122,7 +123,9 @@ def build_init_planning_messages(
             resources.extend(
                 (
                     f"\n<read_result path={json.dumps(str(path.resolve()))}>",
-                    json.dumps(_load_json(path), ensure_ascii=False, indent=2),
+                    json.dumps(
+                        _load_json(path), ensure_ascii=False, separators=(",", ":")
+                    ),
                     "</read_result>",
                 )
             )
@@ -174,6 +177,17 @@ def validate_task_config(
         raise ValueError("planning.information_sources is invalid")
     if planning.get("task_goal_sufficient") != (sources == ["task_goal"]):
         raise ValueError("planning.task_goal_sufficient disagrees with sources")
+    video_plan = planning.get("video_subgoal_list")
+    if "video_subgoal_list" in sources:
+        if not isinstance(video_plan, Mapping) or any(
+            not isinstance(video_plan.get(field), str) or not video_plan[field].strip()
+            for field in ("description_instruction", "task_state_field")
+        ):
+            raise ValueError(
+                "planning.video_subgoal_list requires description_instruction and task_state_field"
+            )
+    elif video_plan is not None:
+        raise ValueError("planning.video_subgoal_list requires the video_subgoal_list source")
     verification = config.get("verification")
     if not isinstance(verification, Mapping):
         raise ValueError("verification must be an object")
@@ -231,6 +245,8 @@ def validate_task_config(
     keyframes = config.get("keyframes")
     if not isinstance(keyframes, list):
         raise ValueError("keyframes must be a list")
+    if bool(keyframes) != ("keyframes" in sources):
+        raise ValueError("keyframe policies disagree with planning.information_sources")
     for index, policy in enumerate(keyframes):
         if not isinstance(policy, Mapping):
             raise ValueError(f"keyframes[{index}] must be an object")

@@ -30,6 +30,8 @@ SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+from harness.init_planning import EXAMPLE_PATHS as TASK_CONFIG_EXAMPLE_PATHS  # noqa: E402
+from harness.init_planning import EXAMPLES_INDEX_PATH as TASK_CONFIG_EXAMPLES_INDEX_PATH  # noqa: E402
 from harness.prompts import build_task_init_messages  # noqa: E402
 from harness.vlm_client import AgenticVLMClient  # noqa: E402
 
@@ -68,25 +70,6 @@ ACTION_CANDIDATES_PATH = (
     / "action_candidates"
     / "action_catalog.json"
 )
-# The VLM reads this index first, selects one information-source profile, and then
-# consults the corresponding JSON as a structural example rather than by task name.
-TASK_CONFIG_EXAMPLES_INDEX_PATH = (
-    REPO_ROOT
-    / "src"
-    / "harness"
-    / "resources"
-    / "task_config_examples"
-    / "README.md"
-)
-TASK_CONFIG_EXAMPLE_PATHS = tuple(
-    TASK_CONFIG_EXAMPLES_INDEX_PATH.parent / filename
-    for filename in (
-        "task_goal_only.json",
-        "task_goal_plus_video_subgoal_list.json",
-        "task_goal_plus_keyframes.json",
-    )
-)
-
 VLM_MODEL_PATH = Path(
     os.environ.get(
         "VLM_MODEL_PATH",
@@ -199,7 +182,9 @@ def _build_direct_messages(
             resource_results.extend(
                 (
                     f"\n<read_result path={json.dumps(str(path.resolve()))}>",
-                    json.dumps(config_examples[path], ensure_ascii=False, indent=2),
+                    json.dumps(
+                        config_examples[path], ensure_ascii=False, separators=(",", ":")
+                    ),
                     "</read_result>",
                 )
             )

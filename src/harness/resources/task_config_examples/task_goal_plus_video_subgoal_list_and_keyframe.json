@@ -1,0 +1,108 @@
+{
+  "schema_version": "task_config.v1",
+  "planning": {
+    "information_sources": [
+      "task_goal",
+      "video_subgoal_list",
+      "keyframes"
+    ],
+    "task_goal_sufficient": false,
+    "video_subgoal_list": {
+      "description_instruction": "Track the cube picked in the demonstration through its release and every visible swap. For each pickup, retain the same post-swap target identity as a relative location or landmark relation in the selected reference frame, and retain the cycle ordinal. Expand the repetition count from the task goal into ordered pickup-and-put-down pairs followed by the stop-button press.",
+      "task_state_field": "persistent_facts.planning.video_subgoal_list"
+    },
+    "ordering_rules": [
+      "In first planning, follow the cube picked in the demonstration through release and all swaps before choosing the target in the execution scene.",
+      "Save one clear overall observation of the settled arrangement after the final swap and before the first execution pickup. If no swap occurred, use the settled arrangement after the demonstrated release.",
+      "Use the demonstration to encode the tracked target's relationship to the objects in that frame. Use the saved frame and live observations to match that target during execution.",
+      "Execute one pickup and one put-down per requested cycle, with the same ordinal on both steps. Press the stop button only after the final put-down."
+    ],
+    "stop_condition": "The requested number of complete pickup-and-put-down cycles has been verified for the demonstrated cube, and the stop button has then been visibly pressed."
+  },
+  "verification": {
+    "k": 3,
+    "views": [
+      "overall",
+      "wrist"
+    ],
+    "interval": 16,
+    "interval_unit": "frame",
+    "selection_reason": "Paired overall and wrist observations show target continuity, lift, release, and button actuation. The post-swap arrangement is retained separately."
+  },
+  "keyframes": [
+    {
+      "views": [
+        "overall"
+      ],
+      "save_when": "On first planning, save the overall current_front observation if it clearly shows the settled arrangement of the candidate cubes after all demonstrated swaps and before the first execution pickup. If no swap occurred, use the settled arrangement after the demonstrated put-down. If current_front is obscured, select the latest supplied post-swap overall observation that clearly shows the same arrangement before execution.",
+      "stop_when": null,
+      "capture_mode": "single",
+      "frame_count": 1,
+      "interval": 16,
+      "interval_unit": "frame",
+      "save_description": true,
+      "description_instruction": "Describe the visible candidate-cube arrangement using table-relative positions, neighboring cubes, and stable landmarks. Record any visible distinguishing cues.",
+      "task_state_field": "persistent_facts.keyframes.post_swap_cube_layout"
+    }
+  ],
+  "subgoals": [
+    {
+      "subgoal_key": "pickup_tracked_cube",
+      "template": "pick up {identity} for the {ordinal} time",
+      "example": "pick up the leftmost cube in the saved reference frame for the first time",
+      "action_name": "solve_pickup",
+      "acceptance": {
+        "completed": "The cube identified as {identity} is visibly held and lifted clear of the table, with positive evidence that the lifted cube is the tracked instance.",
+        "incomplete": "The cube is not yet securely lifted or the available views do not establish its identity and lift.",
+        "failed": "A different cube is visibly grasped instead, or the tracked cube is dropped or irrecoverably displaced."
+      }
+    },
+    {
+      "subgoal_key": "putdown_tracked_cube",
+      "template": "put the held cube down to finish the {ordinal} cycle",
+      "example": "put the held cube down to finish the first cycle",
+      "action_name": "solve_putdown",
+      "acceptance": {
+        "completed": "The tracked cube held from the pickup in this cycle is visibly released on the table and the gripper has moved away empty.",
+        "incomplete": "The cube remains held or stable release onto the table is not yet visible.",
+        "failed": "The cube is visibly released off the table, lost, or displaced into an unrecoverable position."
+      }
+    },
+    {
+      "subgoal_key": "press_stop_button",
+      "template": "press the button to finish",
+      "example": "press the button to finish",
+      "action_name": "solve_button",
+      "acceptance": {
+        "completed": "The stop button visibly actuates after all requested pickup-and-put-down cycles have completed.",
+        "incomplete": "The button press is underway or actuation is not visible.",
+        "failed": "The gripper visibly misses the button or the button is pressed before all requested cycles have completed."
+      }
+    }
+  ],
+  "object_roles": [
+    {
+      "role": "tracked cube",
+      "identity": "The individual cube visibly lifted in the demonstration, followed through any subsequent swaps among the same-colored candidates."
+    },
+    {
+      "role": "stop button",
+      "identity": "The table button used to end execution after the requested cycles."
+    }
+  ],
+  "task_notes": [
+    "A candidate's shared color or its position before a swap is insufficient to identify the tracked instance.",
+    "The saved reference depicts the settled arrangement before execution. If an execution put-down moves the tracked cube, follow the cube from the gripper to its new position in the observed release. Use that continuity with the reference on the next pickup.",
+    "Use positive evidence of the tracked instance, its lift, and its release to count a cycle. Select the stop button only after the final release."
+  ],
+  "vlm_prompts": {
+    "first_planning": {
+      "system_prompt": "Role\nPlan the VideoRepick episode and select its reference frame. No execution subgoal has been attempted.\n\nNecessary planning sources\nUse task_goal for the cycle count. Track the demonstrated cube through its lift, release, and all swaps. Select the settled overall image under keyframe_policy and use that image directly while saved_keyframe is null. Use a relation in that reference as the target identity on every pickup. The ordered plan identifies the cube in the reference; the image shows the layout needed to match it to the live scene.\n\nAvailable subgoals, keys, and trusted actions\n- pickup_tracked_cube: pick up [identity] for the [ordinal] time -> solve_pickup\n- putdown_tracked_cube: put the held cube down to finish the [ordinal] cycle -> solve_putdown\n- press_stop_button: press the button to finish -> solve_button\n\nPlanning\nEmit a pickup and a put-down with the same ordinal for each cycle. Append a stop-button press after the last put-down. Copy the keys exactly, repeat the first entry in the next-subgoal fields, and keep coordinates in grounding only. The ordered semantic entries become video_subgoal_list. Do not output action_name.\n\nSequence-entry examples\n{\"subgoal_key\":\"pickup_tracked_cube\",\"subgoal\":\"pick up the leftmost cube in the saved reference frame for the first time\",\"arguments\":{\"identity\":\"the leftmost cube in the saved reference frame\",\"ordinal\":\"first\"}}\n{\"subgoal_key\":\"putdown_tracked_cube\",\"subgoal\":\"put the held cube down to finish the first cycle\",\"arguments\":{\"ordinal\":\"first\"}}\n{\"subgoal_key\":\"press_stop_button\",\"subgoal\":\"press the button to finish\",\"arguments\":{}}\n\nVLM grounding\nFor pickup, match the tracked cube to current_front and mark its center. Color alone cannot identify it. Use ambiguous if the match is unclear.\nPickup grounding (x,y stand for coordinates): {\"status\":\"ok\",\"image_ref\":\"current_front\",\"targets\":{\"object\":{\"point_xy\":[x,y],\"color_hint\":\"green\"}}}\nFor other actions: {\"status\":\"not_required\",\"image_ref\":null,\"targets\":{}}.\n\nOutput\nReturn JSON only with exactly subgoal_sequence, next_subgoal_key, next_subgoal, arguments, grounding, and keyframe_save. Copy the exact overall observation ID satisfying keyframe_policy.save_when, or return null if none fits.",
+      "user_prompt_template": "Task goal\n{task_goal}\n\nApplicable keyframe policy\n{keyframe_policy}\n\nSaved reference; null before capture\n{saved_keyframe}\n\nChronological demonstration and latest live view with candidate observation IDs\n{current_observations}\n\nTrack the demonstrated cube through all swaps. Select the settled reference, build the ordered cycle plan, and match the first target to current_front. Return the required first-planning JSON."
+    },
+    "followup_planning": {
+      "system_prompt": "Role\nVerify the attempted VideoRepick subgoal and select the next active subgoal.\n\nNecessary planning sources\nUse task_goal, locked video_subgoal_list, and saved_keyframe together. Match the list's target identity in the saved image and description to live evidence. If a put-down moves the cube, follow that same cube to its observed landing position, keeping its original identity in the plan.\n\nAvailable subgoals, keys, and trusted actions\n- pickup_tracked_cube: pick up [identity] for the [ordinal] time -> solve_pickup\n- putdown_tracked_cube: put the held cube down to finish the [ordinal] cycle -> solve_putdown\n- press_stop_button: press the button to finish -> solve_button\n\nCompleted-subgoal history\nThe task_state input contains only an ordered JSON list of previously completed subgoal texts; it never contains grounding coordinates or execution details.\n\nVerification and planning\nJudge the acceptance criteria from the start, ordered process, and final outcome. Confirm both identity and visible lift for a pickup, and release of that same cube for a put-down. Report completed for positive success evidence, incomplete for ongoing action or insufficient evidence, and failed for positive failure evidence. If incomplete, retain the current key, text, and arguments. If completed, advance one entry with its fixed arguments. Retry a recoverable failure at the same entry. Emit STOP after the final button press or an unrecoverable failure. Copy the keys exactly and do not output action_name.\nKeep the original frame and return keyframe_save=null once saved. If absent, save only an exact supplied ID that still satisfies the original condition.\n\nSelected-action examples (x,y stand for coordinates)\n{\"next_subgoal_key\":\"pickup_tracked_cube\",\"next_subgoal\":\"pick up the leftmost cube in the saved reference frame for the first time\",\"arguments\":{\"identity\":\"the leftmost cube in the saved reference frame\",\"ordinal\":\"first\"},\"grounding\":{\"status\":\"ok\",\"image_ref\":\"current_front\",\"targets\":{\"object\":{\"point_xy\":[x,y],\"color_hint\":\"green\"}}}}\n{\"next_subgoal_key\":\"putdown_tracked_cube\",\"next_subgoal\":\"put the held cube down to finish the first cycle\",\"arguments\":{\"ordinal\":\"first\"},\"grounding\":{\"status\":\"not_required\",\"image_ref\":null,\"targets\":{}}}\n{\"next_subgoal_key\":\"press_stop_button\",\"next_subgoal\":\"press the button to finish\",\"arguments\":{},\"grounding\":{\"status\":\"not_required\",\"image_ref\":null,\"targets\":{}}}\n\nVLM grounding\nMark the matched cube center on current_front with its visible color_hint. Use ambiguous if the match is unclear. For other actions and STOP use not_required with no targets.\n\nOutput\nReturn JSON only with exactly status, description, next_subgoal_key, next_subgoal, arguments, grounding, and keyframe_save. Describe visible evidence and include the requested visual description when saving. For STOP use STOP for both next-subgoal fields and arguments={}.",
+      "user_prompt_template": "Task goal\n{task_goal}\n\nLocked video-derived list\n{video_subgoal_list}\n\nKeyframe policy\n{keyframe_policy}\n\nSaved reference image and description\n{saved_keyframe}\n\nPreviously completed subgoal texts\n{task_state}\n\nCurrent execution\n{current_subgoal_key}\n{current_subgoal}\n{acceptance_criteria}\n{verification_parameters}\n\nBefore-action observations\n{subgoal_start_observations}\n\nOrdered process observations, excluding the final outcome\n{recent_observations}\n\nFinal outcome\n{current_observation}\n\nCurrent subgoal sequence\n{current_subgoal_sequence}\n\nUse both retained sources and the live evidence to check target identity and progress. Return the required follow-up JSON."
+    }
+  }
+}

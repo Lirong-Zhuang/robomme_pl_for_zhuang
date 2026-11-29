@@ -14,19 +14,20 @@ cd "$REPO_ROOT"
 # Evaluation configuration: task names, episodes, repeats, and run identity
 # =============================================================================
 
-# Comma-separated RoboMME task categories. Examples:
-# BinFill, StopCube, PickXtimes, SwingXtimes, ButtonUnmask, VideoUnmask,
-# VideoUnmaskSwap, ButtonUnmaskSwap, PickHighlight, VideoRepick,
-# VideoPlaceButton, VideoPlaceOrder, MoveCube, InsertPeg, PatternLock, RouteStick
-TASKS="BinFill"
+# RoboMME task categories according to information source:
+# Task goal only: BinFill, StopCube, PickXtimes, SwingXtimes,  
+# Task goal + video list: MoveCube, VideoUnmask, VideoRepick, VideoPlaceButton, VideoPlaceOrder, InsertPeg, PatternLock, RouteStick，VideoUnmaskSwap,
+# Task goal + single keyframe: PickHighlight, ButtonUnmask,
+# Task goal + keyframes: ButtonUnmaskSwap,
+TASKS="PickHighlight, ButtonUnmask, ButtonUnmaskSwap"
 
 # Exact comma-separated episode IDs override NUM_EPISODES. Leave empty to run
 # episode IDs 0..NUM_EPISODES-1.
 EPISODE_IDS=""
-NUM_EPISODES=10
+NUM_EPISODES=20
 
 # Repeat the same benchmark episode IDs with the same metadata seed/difficulty.
-NUM_REPEATS=2
+NUM_REPEATS=1
 
 MAX_STEPS=3000
 MAX_DECISIONS=50
@@ -46,7 +47,7 @@ GROUNDING_CAMERA_RESOLUTION="${GROUNDING_CAMERA_RESOLUTION:-768}"
 
 SAVE_DIR="runs/evaluation/agentic_v1"
 # Used exactly as written; no model-name suffix is added automatically.
-RUN_NAME="${RUN_NAME:-test_v1.10}"
+RUN_NAME="${RUN_NAME:-test_v1.21}"
 # true deletes this run directory; false resumes non-error episode records and
 # reuses an already generated task config.
 OVERWRITE=false
@@ -95,7 +96,7 @@ VLM_MAX_TOKENS=8192
 VLM_MAX_MODEL_LEN=32768
 # Target vLLM GPU memory in GiB (1 GiB = 1024 MiB). The launcher converts
 # this value to vLLM's --gpu-memory-utilization after querying the selected GPU.
-VLM_GPU_MEMORY_GB="${VLM_GPU_MEMORY_GB:-32}"
+VLM_GPU_MEMORY_GB="${VLM_GPU_MEMORY_GB:-48}"
 
 F2G_ROOT="${F2G_ROOT:-$REPO_ROOT/../F2G-Pose}"
 F2G_CHECKPOINT="${F2G_CHECKPOINT:-$F2G_ROOT/weights/f2g-pose.pt}"
@@ -145,7 +146,7 @@ VLM_BIND_HOST="127.0.0.1"
 VLM_PORT=0
 F2G_HOST="127.0.0.1"
 F2G_PORT=8765
-VLM_STARTUP_TIMEOUT=600
+VLM_STARTUP_TIMEOUT=1800
 F2G_STARTUP_TIMEOUT=300
 
 SERVER_LOG_DIR="$SAVE_DIR/server_logs"

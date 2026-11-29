@@ -7,10 +7,13 @@ from pathlib import Path
 
 from harness.grounding_prompt import render_followup_output
 from harness.grounding_prompt import render_grounding_prompt
+from harness.grounding_prompt import render_subgoal_arguments
 from harness.init_planning import build_init_planning_messages
 from harness.init_planning import validate_task_config
 from harness.prompts import build_task_init_messages
 from harness.prompts.init_prompt import DIRECT_INIT_PROMPT_VERSION
+from harness.task_memory import SubgoalResolver
+from harness.task_memory import TaskMemory
 
 
 class DirectInitPlanningPromptTests(unittest.TestCase):
@@ -64,6 +67,18 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         self.assertIn("For every key", rendered)
         self.assertNotIn("point_xy", rendered)
         self.assertNotIn("Old grid rule", rendered)
+
+    def test_runtime_lists_argument_names_in_both_planning_phases(self) -> None:
+        resources = Path(__file__).resolve().parents[1] / "resources"
+        path = resources / "task_config_examples" / "task_goal_plus_video_subgoal_list.json"
+        config = json.loads(path.read_text())
+        resolver = SubgoalResolver(config, {item["action_name"] for item in config["subgoals"]})
+
+        for first_plan in (True, False):
+            prompt = render_subgoal_arguments(resolver, first_plan=first_plan)
+            self.assertIn('- pickup_cube: ["grasp_reference"]', prompt)
+            self.assertIn('- pickup_peg: ["grasp_reference"]', prompt)
+            self.assertIn("- place_cube_on_target: []", prompt)
 
     def test_buttonunmaskswap_example_uses_fixed_button_subgoals(self) -> None:
         resources = (
@@ -119,14 +134,152 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
             )
 
         user = messages[1]["content"]
-        self.assertEqual(user.count("<read_result path="), 5)
+        self.assertEqual(user.count("<read_result path="), 6)
         self.assertIn("action_catalog.v2", user)
         self.assertIn("task_goal_only.json", user)
         self.assertIn("task_goal_plus_video_subgoal_list.json", user)
         self.assertIn("task_goal_plus_keyframes.json", user)
+        self.assertIn("task_goal_plus_keyframes_single_reference.json", user)
+        self.assertNotIn("task_goal_plus_video_subgoal_list_and_keyframe.json", user)
+        self.assertIn("arguments.grasp_reference", messages[0]["content"])
+
+    def test_video_list_preserves_grasp_reference_separately_from_live_grounding(self) -> None:
+        resources = Path(__file__).resolve().parents[1] / "resources"
+        catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())
+        path = resources / "task_config_examples" / "task_goal_plus_video_subgoal_list.json"
+        config = validate_task_config(json.loads(path.read_text()), catalog, task_name="MoveCube")
+        reference = {
+            "image_ref": "execution_start_overall",
+            "coordinate_space": "normalized_1000",
+            "targets": {"object": {"point_xy": [430, 610], "color_hint": "green"}},
+        }
+        pickup = {
+            "subgoal_key": "pickup_cube",
+            "subgoal": "pick up the cube",
+            "arguments": {"grasp_reference": reference},
+        }
+        placement = {
+            "subgoal_key": "place_cube_on_target",
+            "subgoal": "place the cube onto the target",
+            "arguments": {},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            memory = TaskMemory(Path(directory), config, {item["name"] for item in catalog["actions"]})
+            memory.commit_first_plan(
+                task_goal="Move the cube as shown in the demonstration.",
+                planner_output={
+                    "subgoal_sequence": [pickup, placement],
+                    "next_subgoal_key": pickup["subgoal_key"],
+                    "next_subgoal": pickup["subgoal"],
+                    "arguments": pickup["arguments"],
+                    "grounding": {
+                        "status": "ok",
+                        "image_ref": "current_front",
+                        "targets": {"object": {"point_xy": [110, 156], "color_hint": "green"}},
+                    },
+                },
+            )
+            inputs = memory.build_followup_inputs(
+                verification_parameters=config["verification"],
+                subgoal_start_observations=["start"],
+                recent_observations=["recent"],
+                current_observation="current",
+            )
+        self.assertEqual(inputs["video_subgoal_list"], [pickup, placement])
+
+    def test_single_keyframe_reference_matches_runtime_contract(self) -> None:
+        resources = Path(__file__).resolve().parents[1] / "resources"
+        catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())
+        path = resources / "task_config_examples" / "task_goal_plus_keyframes_single_reference.json"
+        config = validate_task_config(json.loads(path.read_text()), catalog, task_name="PickHighlight")
+
+        self.assertEqual(config["planning"]["information_sources"], ["task_goal", "keyframes"])
+        self.assertEqual(len(config["keyframes"]), 1)
+        policy = config["keyframes"][0]
+        self.assertEqual(policy["capture_mode"], "single")
+        self.assertEqual(policy["frame_count"], 1)
+        self.assertIsNone(policy["stop_when"])
+        press = next(item for item in config["subgoals"] if item["subgoal_key"] == "press_button")
+        criteria = " ".join(press["acceptance"].values()).casefold()
+        self.assertIn("visibly actuates the button", criteria)
+        self.assertNotIn("highlight", criteria)
+        self.assertNotIn("disk", criteria)
 
     def test_direct_prompt_version_is_distinct(self) -> None:
         self.assertTrue(DIRECT_INIT_PROMPT_VERSION.endswith("_direct_json_v1"))
+
+    def test_video_repick_example_retains_both_followup_sources(self) -> None:
+        resources = Path(__file__).resolve().parents[1] / "resources"
+        catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())
+        path = resources / "task_config_examples" / "task_goal_plus_video_subgoal_list_and_keyframe.json"
+        config = validate_task_config(json.loads(path.read_text()), catalog, task_name="VideoRepick")
+        sequence = [
+            {
+                "subgoal_key": item["subgoal_key"],
+                "subgoal": item["example"],
+                "arguments": arguments,
+            }
+            for item, arguments in zip(
+                config["subgoals"],
+                (
+                    {"identity": "the leftmost cube in the saved reference frame", "ordinal": "first"},
+                    {"ordinal": "first"},
+                    {},
+                ),
+                strict=True,
+            )
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            memory = TaskMemory(Path(directory), config, {item["name"] for item in catalog["actions"]})
+            memory.commit_first_plan(
+                task_goal="Pick up the demonstrated cube once, then press the stop button.",
+                planner_output={
+                    "subgoal_sequence": sequence,
+                    "next_subgoal_key": sequence[0]["subgoal_key"],
+                    "next_subgoal": sequence[0]["subgoal"],
+                    "arguments": sequence[0]["arguments"],
+                    "grounding": {
+                        "status": "ok",
+                        "image_ref": "current_front",
+                        "targets": {"object": {"point_xy": [80, 120], "color_hint": "green"}},
+                    },
+                    "keyframe_save": "current_front",
+                },
+            )
+            image_path = "/episode/call_0/current_front_overall.png"
+            memory.save_keyframe_selection(
+                keyframe_save="current_front",
+                observation_paths={"current_front": image_path},
+                description="Three green cubes in a row.",
+            )
+            inputs = memory.build_followup_inputs(
+                verification_parameters=config["verification"],
+                subgoal_start_observations=["start"],
+                recent_observations=["recent"],
+                current_observation="current",
+            )
+        self.assertEqual(inputs["video_subgoal_list"], sequence)
+        self.assertEqual(inputs["keyframe_policy"]["capture_mode"], "single")
+        self.assertEqual(inputs["saved_keyframe"]["image_path"], image_path)
+        self.assertEqual(inputs["saved_keyframe"]["description"], "Three green cubes in a row.")
+
+    def test_init_prompt_allows_complementary_structural_examples(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            direct, _ = build_init_planning_messages(
+                task_name="VideoUnmask",
+                output_path=Path(directory) / "VideoUnmask.json",
+            )
+        tool = build_task_init_messages(
+            task_name="VideoUnmask",
+            action_candidates_path="/resources/action_catalog.json",
+            task_config_examples_index_path="/resources/README.md",
+            task_config_output_path="/output/VideoUnmask.json",
+        )
+
+        for messages in (direct, tool):
+            self.assertIn("consult multiple structural examples as needed", messages[0]["content"])
+            self.assertIn("Use both only if omitting either leaves a gap", messages[0]["content"])
+        self.assertIn("use complementary structure from multiple examples", direct[1]["content"])
 
     def test_tool_prompt_transport_remains_available(self) -> None:
         messages = build_task_init_messages(

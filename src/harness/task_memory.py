@@ -200,6 +200,9 @@ class SubgoalResolver:
     def keys(self) -> tuple[str, ...]:
         return tuple(self._by_key)
 
+    def argument_names(self, subgoal_key: str) -> tuple[str, ...]:
+        return tuple(sorted(self._by_key[subgoal_key]["argument_names"]))
+
     def resolve(
         self,
         *,
@@ -523,6 +526,7 @@ class TaskMemory:
             inputs["keyframe_policy"] = self._keyframe_policy_input(
                 keyframe_policy_index
             )
+            inputs["keyframe_policy"]["capture_available"] = True
             inputs["saved_keyframe"] = None
         return inputs
 
@@ -545,6 +549,12 @@ class TaskMemory:
         output = {key: output.get(key) for key in expected_fields}
         if self.uses_keyframes:
             selected_keyframe = output.get(_KEYFRAME_SAVE_FIELD)
+            if (
+                isinstance(selected_keyframe, Mapping)
+                and set(selected_keyframe) <= {"observation_id", "description"}
+                and isinstance(selected_keyframe.get("observation_id"), str)
+            ):
+                selected_keyframe = selected_keyframe["observation_id"]
             if isinstance(selected_keyframe, str):
                 selected_keyframe = selected_keyframe.strip()
                 output[_KEYFRAME_SAVE_FIELD] = selected_keyframe or None
@@ -884,6 +894,18 @@ class TaskMemory:
                 state,
                 keyframe_policy_index,
             )
+            saved = inputs["saved_keyframe"]
+            inputs["keyframe_policy"]["capture_available"] = (
+                saved is None or not saved.get("capacity_reached", True)
+            )
+            other_evidence = [
+                {**keyframe, "save_when": self.keyframe_policies[index]["save_when"]}
+                for index in range(len(self.keyframe_policies))
+                if index != keyframe_policy_index
+                if (keyframe := self._saved_keyframe_input(state, index)) is not None
+            ]
+            if other_evidence:
+                inputs["retained_keyframes"] = other_evidence
         if self.uses_video_subgoal_list:
             inputs["video_subgoal_list"] = [
                 {
@@ -925,6 +947,7 @@ class TaskMemory:
         description: str | None = None,
         policy_index: int = 0,
         overwrite: bool = False,
+        capture_context: str | None = None,
     ) -> dict[str, Any]:
         """Resolve one VLM observation ID and retain its trusted image address.
 
@@ -932,6 +955,8 @@ class TaskMemory:
         execution loop. The loop later calls this method with its trusted ID-to-path
         mapping. This method stores the resolved reference in the configured compact
         task-state field; it does not copy or move the image file itself.
+        Once a policy is full, later selections are logged and ignored
+        unless overwrite is explicitly requested.
         """
 
         state = self._required_state()
@@ -940,17 +965,6 @@ class TaskMemory:
         if not self.uses_keyframes:
             raise ValueError("task config does not enable keyframe saving")
         observation_id = _required_string("keyframe_save", keyframe_save)
-        if not isinstance(observation_paths, Mapping):
-            raise ValueError("observation_paths must be an ID-to-path object")
-        try:
-            image_path = _required_string(
-                f"observation_paths[{observation_id!r}]",
-                observation_paths[observation_id],
-            )
-        except KeyError as error:
-            raise ValueError(
-                f"keyframe_save is not a supplied observation ID: {observation_id!r}"
-            ) from error
         if not isinstance(policy_index, int) or not (
             0 <= policy_index < len(self.keyframe_policies)
         ):
@@ -963,6 +977,40 @@ class TaskMemory:
             f"keyframes[{policy_index}].task_state_field",
             policy.get("task_state_field"),
         )
+        existing = self._task_state_field_value(state, field_path)
+        capture_mode = policy["capture_mode"]
+        full_sequence = (
+            capture_mode == "sequence"
+            and isinstance(existing, list)
+            and len(existing) >= policy["frame_count"]
+        )
+        full_single = capture_mode == "single" and existing is not None
+        if not overwrite and (full_single or full_sequence):
+            event = self.event_log.append(
+                "keyframe_save_ignored",
+                reason=(
+                    "single_keyframe_already_saved" if full_single
+                    else "keyframe_sequence_at_capacity"
+                ),
+                policy_index=policy_index,
+                field_path=field_path,
+                observation_id=observation_id,
+            )
+            state["event_cursor"] = event["event_id"]
+            self.state_store.save(state)
+            return _json_copy(state)
+
+        if not isinstance(observation_paths, Mapping):
+            raise ValueError("observation_paths must be an ID-to-path object")
+        try:
+            image_path = _required_string(
+                f"observation_paths[{observation_id!r}]",
+                observation_paths[observation_id],
+            )
+        except KeyError as error:
+            raise ValueError(
+                f"keyframe_save is not a supplied observation ID: {observation_id!r}"
+            ) from error
         if description is None:
             raise ValueError(
                 "description is required for every saved keyframe observation"
@@ -973,11 +1021,10 @@ class TaskMemory:
             "description": _required_string("description", description),
             "policy_index": policy_index,
         }
+        if capture_context is not None:
+            record["capture_context"] = _required_string("capture_context", capture_context)
 
-        existing = self._task_state_field_value(state, field_path)
-        capture_mode = policy["capture_mode"]
         if capture_mode == "sequence":
-            frame_count = policy["frame_count"]
             if overwrite:
                 records: list[dict[str, Any]] = []
             elif existing is None:
@@ -999,12 +1046,6 @@ class TaskMemory:
                         "keyframe observation is already saved with different "
                         f"content: {observation_id!r} at {image_path!r}"
                     )
-            if len(records) >= frame_count:
-                raise RuntimeError(
-                    "keyframe sequence already reached the frame_count upper "
-                    f"bound of {frame_count}: "
-                    f"{field_path}"
-                )
             records.append(record)
             return self.set_task_state_field(
                 field_path,
@@ -1012,12 +1053,6 @@ class TaskMemory:
                 source=f"keyframe_observation:{observation_id}",
             )
 
-        if existing is not None and not overwrite:
-            if existing == record:
-                return _json_copy(state)
-            raise RuntimeError(
-                f"single keyframe task-state field is already populated: {field_path}"
-            )
         return self.set_task_state_field(
             field_path,
             record,
@@ -1113,6 +1148,24 @@ class TaskMemory:
         saved = self._task_state_field_value(state, field_path)
         if saved is None:
             return None
+
+        def observation_input(item: Mapping[str, Any], label: str) -> dict[str, Any]:
+            context = item.get("capture_context")
+            reference = {}
+            if context:
+                reference["reference"] = (
+                    f"Use keyframe {label} as earlier visual evidence. "
+                    f"This frame was captured {context}."
+                )
+            return {
+                **reference,
+                "observation_id": item.get("observation_id"),
+                "image": "<image>",
+                "image_path": _required_string("saved keyframe image_path", item.get("image_path")),
+                "description": item.get("description"),
+            }
+
+        label = field_path.rsplit(".", 1)[-1]
         if policy["capture_mode"] == "sequence":
             if not isinstance(saved, list):
                 raise ValueError(
@@ -1125,17 +1178,7 @@ class TaskMemory:
                         f"saved keyframe sequence item must be an object: "
                         f"{field_path}[{index}]"
                     )
-                observations.append(
-                    {
-                        "observation_id": item.get("observation_id"),
-                        "image": "<image>",
-                        "image_path": _required_string(
-                            "saved keyframe image_path",
-                            item.get("image_path"),
-                        ),
-                        "description": item.get("description"),
-                    }
-                )
+                observations.append(observation_input(item, f"{label}[{index}]"))
             frame_count = policy["frame_count"]
             return {
                 "task_config_ref": f"task_config.keyframes[{policy_index}]",
@@ -1149,17 +1192,10 @@ class TaskMemory:
             }
         if not isinstance(saved, Mapping):
             raise ValueError(f"saved keyframe must be an object: {field_path}")
-        image_path = _required_string(
-            "saved keyframe image_path",
-            saved.get("image_path"),
-        )
         return {
             "task_config_ref": f"task_config.keyframes[{policy_index}]",
             "task_state_ref": field_path,
-            "observation_id": saved.get("observation_id"),
-            "image": "<image>",
-            "image_path": image_path,
-            "description": saved.get("description"),
+            **observation_input(saved, label),
         }
 
     def _keyframe_selection(self, planner_output: Mapping[str, Any]) -> str | None:

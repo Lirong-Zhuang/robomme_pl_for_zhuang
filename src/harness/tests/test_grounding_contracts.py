@@ -89,6 +89,10 @@ def test_colored_pickup_accepts_only_2d_point_and_color() -> None:
     }
 
 
+def test_colored_pickup_rejects_an_unsupported_color_before_segmentation() -> None:
+    with pytest.raises(ValueError, match="color_hint must be one of"):
+        _registry().validate("solve_pickup", _point("object", color_hint="visible_color"))
+
 def test_normalized_1000_coordinates_are_converted_before_validation() -> None:
     grounding = {
         **_point("object", color_hint="red"),
