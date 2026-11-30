@@ -64,6 +64,7 @@ from oracle_plus.action_runtime import OraclePlusPlannerRuntime
 from robomme import robomme_env
 from robomme.env_record_wrapper import BenchmarkEnvBuilder
 from utils import RolloutRecorder
+from utils import TASK_NAME_LIST
 
 
 GROUNDING_CAMERA_NAME = "grounding_camera"
@@ -124,6 +125,17 @@ def _csv(value: str) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+def _tasks(value: str) -> list[str]:
+    """Expand the special ALL selector or return explicit task names."""
+
+    tasks = _csv(value)
+    if any(task.casefold() == "all" for task in tasks):
+        if len(tasks) != 1:
+            raise ValueError("--tasks ALL cannot be combined with explicit task names")
+        return list(TASK_NAME_LIST)
+    return tasks
+
+
 def _episode_ids(value: str) -> list[int] | None:
     if not value.strip():
         return None
@@ -167,7 +179,11 @@ def parse_args() -> argparse.Namespace:
         default=768,
         help="native square resolution used by grounding_camera and F2G",
     )
-    parser.add_argument("--tasks", default="BinFill")
+    parser.add_argument(
+        "--tasks",
+        default="BinFill",
+        help="comma-separated RoboMME task names, or ALL to run every task",
+    )
     parser.add_argument("--episode-ids", default="")
     parser.add_argument("--num-episodes", type=int, default=10)
     parser.add_argument("--num-repeats", type=int, default=1)
@@ -1972,7 +1988,7 @@ def run_episode(
 
 def main() -> None:
     args = parse_args()
-    tasks = _csv(args.tasks)
+    tasks = _tasks(args.tasks)
     episode_ids = _episode_ids(args.episode_ids) or list(range(args.num_episodes))
     for name, value in (
         ("num_episodes", args.num_episodes),

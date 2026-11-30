@@ -19,7 +19,8 @@ cd "$REPO_ROOT"
 # Task goal + video list: MoveCube, VideoUnmask, VideoRepick, VideoPlaceButton, VideoPlaceOrder, InsertPeg, PatternLock, RouteStick，VideoUnmaskSwap,
 # Task goal + single keyframe: PickHighlight, ButtonUnmask,
 # Task goal + keyframes: ButtonUnmaskSwap,
-TASKS="BinFill, PickXtimes, SwingXtimes"
+# Use ALL to run every RoboMME task, or provide a comma-separated subset.
+TASKS="${TASKS:-BinFill, PickXtimes, SwingXtimes}"
 
 # Exact comma-separated episode IDs override NUM_EPISODES. Leave empty to run
 # episode IDs 0..NUM_EPISODES-1.
