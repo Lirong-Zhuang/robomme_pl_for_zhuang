@@ -70,6 +70,16 @@ class VLMClientMessageTest(unittest.TestCase):
                 [],
             )
 
+    def test_live_png_can_be_sent_without_a_file(self) -> None:
+        converted = _openai_messages(
+            [{"role": "user", "content": "Remembered description: red cube at left. Live view: <image>"}],
+            [b"PNG"],
+        )
+        self.assertEqual(converted[0]["content"], [
+            {"type": "text", "text": "Remembered description: red cube at left. Live view: "},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,UE5H"}},
+        ])
+
     def test_parses_json_after_wrapper_text(self) -> None:
         self.assertEqual(
             _parse_json_object('answer follows: {"status": "ok"}\nignored'),

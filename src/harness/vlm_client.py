@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import time
 import urllib.error
@@ -13,6 +14,7 @@ from oracle_plus.runtime_metrics import latency_summary
 
 
 PLANNING_PHASES = ("init_planning", "in_task_planning", "auxiliary")
+ImageInput = str | bytes
 
 
 def _parse_json_object(text: str) -> dict[str, Any]:
@@ -32,9 +34,9 @@ def _parse_json_object(text: str) -> dict[str, Any]:
 
 def _openai_messages(
     messages: list[dict[str, str]],
-    images: list[str],
+    images: list[ImageInput],
 ) -> list[dict[str, Any]]:
-    """Replace ordered ``<image>`` markers with local OpenAI image parts."""
+    """Replace ordered image markers with file URLs or in-memory PNGs."""
 
     image_index = 0
     converted: list[dict[str, Any]] = []
@@ -54,20 +56,25 @@ def _openai_messages(
             if index == len(pieces) - 1:
                 continue
             if image_index >= len(images):
-                raise ValueError("VLM prompt contains more image markers than paths")
-            image_path = Path(images[image_index]).expanduser().resolve()
-            if not image_path.is_file():
-                raise FileNotFoundError(f"VLM image does not exist: {image_path}")
+                raise ValueError("VLM prompt contains more image markers than images")
+            source = images[image_index]
+            if isinstance(source, bytes):
+                url = "data:image/png;base64," + base64.b64encode(source).decode("ascii")
+            else:
+                image_path = Path(source).expanduser().resolve()
+                if not image_path.is_file():
+                    raise FileNotFoundError(f"VLM image does not exist: {image_path}")
+                url = image_path.as_uri()
             parts.append(
                 {
                     "type": "image_url",
-                    "image_url": {"url": image_path.as_uri()},
+                    "image_url": {"url": url},
                 }
             )
             image_index += 1
         converted.append({"role": role, "content": parts})
     if image_index != len(images):
-        raise ValueError("VLM request has more image paths than prompt markers")
+        raise ValueError("VLM request has more images than prompt markers")
     return converted
 
 
@@ -160,7 +167,7 @@ class AgenticVLMClient:
         self,
         *,
         messages: list[dict[str, str]],
-        images: list[str] | None = None,
+        images: list[ImageInput] | None = None,
         planning_phase: str,
         timeout_seconds: float | None = None,
     ) -> tuple[dict[str, Any], str, float, float]:

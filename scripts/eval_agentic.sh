@@ -17,8 +17,8 @@ cd "$REPO_ROOT"
 # RoboMME task categories according to information source:
 # Task goal only: BinFill, StopCube, PickXtimes, SwingXtimes,  
 # Task goal + video list: MoveCube, VideoUnmask, VideoRepick, VideoPlaceButton, VideoPlaceOrder, InsertPeg, PatternLock, RouteStick，VideoUnmaskSwap,
-# Task goal + single keyframe: PickHighlight, ButtonUnmask,
-# Task goal + keyframes: ButtonUnmaskSwap,
+# Task goal + single keyframe description: PickHighlight, ButtonUnmask,
+# Task goal + keyframe description sequence: ButtonUnmaskSwap,
 # Use ALL to run every RoboMME task, or provide a comma-separated subset.
 TASKS="${TASKS:-BinFill, PickXtimes, SwingXtimes}"
 

@@ -22,7 +22,7 @@ from .task_description import get_task_description
 
 TASK_CONFIG_SCHEMA_VERSION = "task_config.v1"
 INIT_PROMPT_VERSION = "minimal_task_config_v40_visible_button_press_cycle"
-DIRECT_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_direct_json_v1"
+DIRECT_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_direct_json_v2"
 
 
 @dataclass(frozen=True)
@@ -272,7 +272,9 @@ Critical context-inference task:
   exactly one single keyframe policy with frame_count=1. Only an explicitly
   described later state change may justify additional policies or a sequence.
 - Use video_subgoal_list for necessary facts derived from the demonstration, and
-  keyframes for necessary visual evidence from the demonstration or live execution.
+  keyframes for necessary text descriptions of transient visual evidence from
+  the demonstration or live execution. A keyframe is represented in memory by
+  its description and capture context, with no image, path, or attachment.
   Use both only if omitting either leaves a gap. If a selected frame is already
   available for the first action, use it to match the target in the current image.
 - List all needed sources separately in planning.information_sources. For example,
@@ -284,7 +286,8 @@ Critical context-inference task:
   the ordered plan retain an observable identity or relative relation in the
   selected step's semantic arguments. A requested color or action alone may
   identify what is hidden without identifying its visible container. If the
-  relation needs an image for later matching, retain that image as a keyframe.
+  relation is needed for later matching, retain a precise keyframe description of
+  the objects, distinguishing features, and relative positions.
   In runtime prompts, infer the actual relation from the episode evidence and
   mark the current target ambiguous when the observations cannot establish it.
 - For a config with video_subgoal_list, require a grasp_reference argument for
@@ -305,7 +308,8 @@ Critical context-inference task:
   When the object moves, locate it again from live evidence.
 - Use one single policy when one frame is sufficient. Apply the explicit later
   scene-change requirement above before adding multiple frames. Return an empty
-  list when no frames are needed. keyframe_save selects at most one frame per call.
+  list when no descriptions are needed. keyframe_save describes at most one
+  qualifying observation per call.
 - Before finalizing keyframe policies, check whether task_goal, all evidence those
   policies will retain, and ordinary later observations are jointly sufficient to
   recover every target identity and cross-time correspondence needed at every later
@@ -428,13 +432,15 @@ Runtime-placeholder contract (an exact source-dependent API):
   is non-empty it must additionally contain {{keyframe_policy}} and
   {{saved_keyframe}}. keyframe_policy is a runtime object copied from the applicable
   task_config.keyframes entry and includes its task_config_ref and exact save_when
-  condition. saved_keyframe is null before capture and otherwise explicitly carries
-  the saved image and description. The prompt must not verify a subgoal. It must
+  condition. saved_keyframe is null before capture and otherwise carries only
+  text evidence and capture metadata. The prompt must not verify a subgoal. It must
   require JSON with exactly subgoal_sequence, next_subgoal_key, next_subgoal,
   arguments, and grounding when keyframes is empty. When keyframes is non-empty, it
-  must require exactly those fields plus keyframe_save. If a supplied frame
-  already meets save_when, copy its exact observation ID into keyframe_save in
-  this call. Otherwise use null. Every subgoal_sequence entry must contain exactly
+  must require exactly those fields plus keyframe_save. If a supplied frame meets
+  save_when and capture is available, set keyframe_save to
+  {{"observation_id":"exact supplied ID","description":"task-relevant plain text"}}.
+  Follow description_instruction using evidence visible in the selected observation.
+  Otherwise use null. Every subgoal_sequence entry must contain exactly
   subgoal_key, subgoal, and arguments. The next fields must duplicate the first
   sequence entry. The VLM must not output action_name; the harness resolves it from
   next_subgoal_key. For a task whose later sequence depends on an eval-time transient
@@ -465,8 +471,9 @@ Runtime-placeholder contract (an exact source-dependent API):
   keyframes is non-empty, require exactly those fields plus keyframe_save. On every
   keyframe-task call, inspect both the sliding-window observations and current
   observation against save_when in the supplied keyframe_policy object. Save as
-  soon as an eligible candidate is supplied: return its exact observation ID in
-  keyframe_save in that same call, even if the action is still incomplete or
+  soon as an eligible candidate is supplied: return the same keyframe_save object
+  with its exact observation ID and a standalone text description in that call,
+  even if the action is still incomplete or
   the cue has disappeared by the final observation. For a single policy, choose
   the earliest supplied frame that meets the full condition. Return null only
   when no eligible candidate exists or the applicable policy is complete.
@@ -478,9 +485,10 @@ Runtime-placeholder contract (an exact source-dependent API):
   evidence alone is not a reason to return null while that policy remains open.
   status must be
   completed, incomplete, or failed; description must contain only concise observable
-  evidence for that status. When keyframe_save is non-null and save_description is
-  true, description must also include the visible facts requested by the matching
-  description_instruction. If status is incomplete, the next key, text, and
+  evidence for that status. Put the visible facts requested by the matching
+  description_instruction in keyframe_save.description. Include identities,
+  relative positions, and any visible correspondence needed by later decisions.
+  If status is incomplete, the next key, text, and
   arguments must retain the current subgoal. If completed, advance according to the
   embedded planning policy and completed-subgoal history. If failed, select an embedded,
   trusted retry or recovery when the task remains recoverable; otherwise return STOP
@@ -509,14 +517,14 @@ Information-source transport is covered by the required conditional placeholders
   {{current_observations}}.
 - A video-derived subgoal list or strategy saved for later calls arrives explicitly
   inside {{video_subgoal_list}}, never inside {{task_state}}.
-- Saved keyframes and their descriptions arrive explicitly inside
+- Saved keyframe descriptions arrive explicitly inside
   {{saved_keyframe}} for the current capture policy, never inside {{task_state}}.
   Harness supplies evidence from other saved policies separately and makes it
   available for planning; keep the generated placeholder set unchanged.
-  For single capture saved_keyframe contains one image placeholder;
-  for sequence capture it contains the ordered saved observations, their image
-  placeholders and descriptions, saved_count, the frame-count upper bound, and the
-  observable stop condition.
+  For single capture saved_keyframe contains one description and its capture
+  context; for sequence capture it contains ordered descriptions and their
+  capture contexts, saved_count, the frame-count upper bound, and the observable
+  stop condition. Live observations are the only image inputs.
 - The applicable keyframe entry and exact save_when condition arrive inside
   {{keyframe_policy}}, as an object whose task_config_ref identifies its source.
 Do not introduce alternate aliases such as {{video_observations}},

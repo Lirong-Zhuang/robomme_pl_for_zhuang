@@ -46,7 +46,7 @@ KEYFRAME_EVIDENCE_FINAL_CHECK = (
     "Find an explicit later scene transition in that current task text before adding multiple keyframes. "
     "A cover returning to the table to hide a target is the initial covering event. "
     "For a task that only describes this covering event and asks you to retrieve the target, "
-    "use exactly one pre-cover policy with capture_mode=single and frame_count=1 when a saved frame is needed. "
+    "use exactly one pre-cover policy with capture_mode=single and frame_count=1 when a description is needed. "
     "Include a sequence only if the current task text separately describes what moves or changes "
     "after the initial event and multiple times must be retained to resolve the target. "
     "Apply the same restriction to capture conditions and ordering rules. "
@@ -102,21 +102,21 @@ def keyframe_evidence_constraint(task_name: str) -> str:
     if description.multi_keyframe_evidence is None:
         constraint.append(
             "The task description provides no separate scene transition that justifies "
-            "multiple retained views. The keyframes list must be empty or contain exactly "
+            "text descriptions from multiple views. The keyframes list must be empty or contain exactly "
             "one policy with capture_mode=single and frame_count=1."
         )
     else:
         constraint.append(
             f"Documented later change: {json.dumps(description.multi_keyframe_evidence)}. "
-            "Use multiple views only if this event requires them for a later decision. "
+            "Describe multiple views only if this event requires them for a later decision. "
             "For a demonstration event, use the video-derived list when it is sufficient."
         )
     if description.keyframe_reference_evidence is not None:
         constraint.append(
             f"Documented reference cue: {json.dumps(description.keyframe_reference_evidence)}. "
             "If saving the initial reference, use this cue in save_when, description_instruction, "
-            "and both runtime prompts. Save the earliest supplied frame where the cue identifies "
-            "the target, in the same call. Use the example for structure only."
+            "and both runtime prompts. Describe the earliest supplied frame where the cue "
+            "identifies the target, in the same call. Use the example for structure only."
         )
     constraint.append(
         "Before returning the JSON, match planning.information_sources to keyframes and the other "
@@ -203,7 +203,7 @@ def prepare_generated_task_config(
         if config.get("keyframes"):
             sections.extend((
                 "Applicable capture policy and save condition\n{keyframe_policy}",
-                "Saved keyframe evidence for planning\n{saved_keyframe}",
+                "Saved keyframe descriptions for planning\n{saved_keyframe}",
             ))
         sections.extend((
             "Previously completed subgoal texts\n{task_state}",
@@ -369,7 +369,7 @@ def validate_task_config(
         ):
             raise ValueError(
                 "The current task provides no explicit later scene change justifying "
-                "multiple retained views. Return no keyframe policy or one single policy "
+                "text descriptions from multiple views. Return no keyframe policy or one single policy "
                 "with frame_count=1."
             )
     uses_keyframes = bool(keyframes)

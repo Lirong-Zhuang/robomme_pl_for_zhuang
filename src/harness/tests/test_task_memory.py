@@ -443,7 +443,7 @@ def test_followup_inputs_include_only_completed_subgoal_history_and_acceptance(
     assert "keyframe_policy" not in inputs
 
 
-def test_keyframe_task_selects_trusted_observation_id_and_saves_path(
+def test_keyframe_task_saves_only_description_from_trusted_observation(
     tmp_path: Path,
 ) -> None:
     memory = _keyframe_memory(tmp_path)
@@ -486,35 +486,35 @@ def test_keyframe_task_selects_trusted_observation_id_and_saves_path(
     )
     assert inputs["saved_keyframe"] is None
 
+    selection = {
+        "observation_id": "current_overall",
+        "description": "The highlight is visible on the red cube at left.",
+    }
     memory.commit_followup(
         {
             "status": "completed",
-            "description": "The highlight is visible on the red cube at left.",
+            "description": "The gripper withdrew from the button.",
             "next_subgoal_key": "put_into_bin",
             "next_subgoal": "put it into the bin",
             "arguments": {},
             "grounding": _point_grounding("container"),
-            "keyframe_save": "current_overall",
+            "keyframe_save": selection,
         }
     )
     state = memory.save_keyframe_selection(
-        keyframe_save="current_overall",
-        observation_paths={
-            "sliding_1_overall": "/episode/frames/0001.png",
-            "current_overall": "/episode/frames/0002.png",
-        },
-        description="The highlight is visible on the red cube at left.",
+        keyframe_save=selection,
+        observation_ids={"sliding_1_overall", "current_overall"},
     )
 
     saved = state["persistent_facts"]["keyframes"]["highlight_reveal"]
     assert saved == {
         "observation_id": "current_overall",
-        "image_path": "/episode/frames/0002.png",
         "description": "The highlight is visible on the red cube at left.",
         "policy_index": 0,
     }
     events = memory.query_events(event_type="task_state_field_updated")
     assert events[-1]["source"] == "keyframe_observation:current_overall"
+    assert events[-1]["value"] == saved
 
     later_inputs = memory.build_followup_inputs(
         verification_parameters={"k": 3},
@@ -525,9 +525,6 @@ def test_keyframe_task_selects_trusted_observation_id_and_saves_path(
     assert later_inputs["saved_keyframe"] == {
         "task_config_ref": "task_config.keyframes[0]",
         "task_state_ref": "persistent_facts.keyframes.highlight_reveal",
-        "observation_id": "current_overall",
-        "image": "<image>",
-        "image_path": "/episode/frames/0002.png",
         "description": "The highlight is visible on the red cube at left.",
     }
 
@@ -539,12 +536,12 @@ def test_keyframe_output_canonicalization_strips_selected_id(
     output = memory.canonicalize_planner_output(
         {
             **_first_plan_output(),
-            "keyframe_save": "  current_front  ",
+            "keyframe_save": {"observation_id": "  current_front  ", "description": "  A red cube.  "},
         },
         first_plan=True,
     )
 
-    assert output["keyframe_save"] == "current_front"
+    assert output["keyframe_save"] == {"observation_id": "current_front", "description": "A red cube."}
 
 
 def test_video_subgoal_list_is_an_explicit_followup_input(tmp_path: Path) -> None:
@@ -592,27 +589,26 @@ def test_keyframe_selection_rejects_missing_or_untrusted_ids(tmp_path: Path) -> 
     )
     with pytest.raises(ValueError, match="not a supplied observation ID"):
         memory.save_keyframe_selection(
-            keyframe_save="invented_frame",
-            observation_paths={"current_overall": "/episode/frames/0002.png"},
+            keyframe_save={"observation_id": "invented_frame", "description": "A red cube."},
+            observation_ids={"current_overall"},
         )
 
 
-def test_full_single_policy_ignores_reused_window_id_at_a_new_path(tmp_path: Path) -> None:
+def test_full_single_policy_ignores_later_description(tmp_path: Path) -> None:
     memory = _keyframe_memory(tmp_path)
+    selection = {"observation_id": "current_front", "description": "The red cube is visible."}
     memory.commit_first_plan(
         task_goal="Pick the highlighted cube.",
-        planner_output={**_first_plan_output(), "keyframe_save": "current_front"},
+        planner_output={**_first_plan_output(), "keyframe_save": selection},
     )
     memory.save_keyframe_selection(
-        keyframe_save="current_front",
-        observation_paths={"current_front": "/episode/call_0/current_front.png"},
-        description="The red cube is visible.",
+        keyframe_save=selection,
+        observation_ids={"current_front"},
     )
 
     state = memory.save_keyframe_selection(
-        keyframe_save="current_front",
-        observation_paths={"current_front": "/episode/call_1/current_front.png"},
-        description="The red cube is covered.",
+        keyframe_save={"observation_id": "current_front", "description": "The red cube is covered."},
+        observation_ids={"current_front"},
     )
 
     events = memory.query_events(event_type="keyframe_save_ignored")
@@ -626,7 +622,6 @@ def test_full_single_policy_ignores_reused_window_id_at_a_new_path(tmp_path: Pat
         recent_observations=["recent"],
         current_observation="current_front",
     )
-    assert inputs["saved_keyframe"]["image_path"] == "/episode/call_0/current_front.png"
     assert inputs["saved_keyframe"]["description"] == "The red cube is visible."
 
 
@@ -638,16 +633,20 @@ def test_sequence_keyframe_appends_until_frame_count(tmp_path: Path) -> None:
     )
 
     state = memory.save_keyframe_selection(
-        keyframe_save="overall_1",
-        observation_paths={"overall_1": "/episode/frames/0001.png"},
-        description="The tracked container is moving from left toward center.",
+        keyframe_save={
+            "observation_id": "overall_1",
+            "description": "The tracked container is moving from left toward center.",
+        },
+        observation_ids={"overall_1"},
     )
     assert len(state["persistent_facts"]["keyframes"]["container_tracking"]) == 1
 
     state = memory.save_keyframe_selection(
-        keyframe_save="overall_2",
-        observation_paths={"overall_2": "/episode/frames/0002.png"},
-        description="The tracked container has settled at center-right.",
+        keyframe_save={
+            "observation_id": "overall_2",
+            "description": "The tracked container has settled at center-right.",
+        },
+        observation_ids={"overall_2"},
         capture_context="during execution of subgoal press_second_button (selected in planning call 2)",
     )
     saved = state["persistent_facts"]["keyframes"]["container_tracking"]
@@ -669,22 +668,14 @@ def test_sequence_keyframe_appends_until_frame_count(tmp_path: Path) -> None:
         "stop_when": "All tracked containers have settled.",
         "observations": [
             {
-                "observation_id": "overall_1",
-                "image": "<image>",
-                "image_path": "/episode/frames/0001.png",
                 "description": (
                     "The tracked container is moving from left toward center."
                 ),
             },
             {
-                "reference": (
-                    "Use keyframe container_tracking[1] as earlier visual evidence. "
-                    "This frame was captured during execution of subgoal press_second_button "
-                    "(selected in planning call 2)."
+                "capture_context": (
+                    "during execution of subgoal press_second_button (selected in planning call 2)"
                 ),
-                "observation_id": "overall_2",
-                "image": "<image>",
-                "image_path": "/episode/frames/0002.png",
                 "description": "The tracked container has settled at center-right.",
             },
         ],
@@ -692,9 +683,8 @@ def test_sequence_keyframe_appends_until_frame_count(tmp_path: Path) -> None:
 
     assert inputs["keyframe_policy"]["capture_available"] is False
     unchanged = memory.save_keyframe_selection(
-        keyframe_save="overall_3",
-        observation_paths={"overall_3": "/episode/frames/0003.png"},
-        description="Another later observation.",
+        keyframe_save={"observation_id": "overall_3", "description": "Another later observation."},
+        observation_ids={"overall_3"},
     )
     assert unchanged["persistent_facts"] == state["persistent_facts"]
     assert memory.query_events(event_type="keyframe_save_ignored")[-1]["reason"] == (
@@ -707,14 +697,14 @@ def test_saved_evidence_remains_available_when_capture_switches_policy(tmp_path:
     second = _sequence_keyframe_memory(tmp_path).keyframe_policies[0]
     config = {**_task_config(), "keyframes": [first, second]}
     memory = TaskMemory(tmp_path / "episode", config, ALLOWED_ACTIONS)
+    selection = {"observation_id": "initial", "description": "The visible initial target."}
     memory.commit_first_plan(
         task_goal="Track the object across the observed events.",
-        planner_output={**_first_plan_output(), "keyframe_save": "initial"},
+        planner_output={**_first_plan_output(), "keyframe_save": selection},
     )
     memory.save_keyframe_selection(
-        keyframe_save="initial",
-        observation_paths={"initial": "/episode/initial.png"},
-        description="The visible initial target.",
+        keyframe_save=selection,
+        observation_ids={"initial"},
         capture_context="at the start of execution, before any action (selected in planning call 0)",
     )
 
@@ -727,42 +717,34 @@ def test_saved_evidence_remains_available_when_capture_switches_policy(tmp_path:
     )
     assert inputs["keyframe_policy"]["capture_available"] is True
     assert inputs["saved_keyframe"] is None
-    assert inputs["retained_keyframes"][0]["image_path"] == "/episode/initial.png"
+    assert inputs["retained_keyframes"][0]["description"] == "The visible initial target."
     assert inputs["retained_keyframes"][0]["task_config_ref"] == "task_config.keyframes[0]"
-    assert inputs["retained_keyframes"][0]["reference"] == (
-        "Use keyframe highlight_reveal as earlier visual evidence. "
-        "This frame was captured at the start of execution, before any action "
-        "(selected in planning call 0)."
+    assert inputs["retained_keyframes"][0]["capture_context"] == (
+        "at the start of execution, before any action (selected in planning call 0)"
     )
 
 
-def test_keyframe_selection_normalizes_observation_id_and_ignores_model_caption(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "selection",
+    [
+        "current_front",
+        {"observation_id": "current_front"},
+        {"observation_id": "current_front", "description": ""},
+        {"observation_id": "current_front", "description": "<image>"},
+        {"observation_id": "current_front", "description": "data:image/png;base64,abc"},
+        {"observation_id": "current_front", "description": "A cube.", "image_path": "old.png"},
+    ],
+)
+def test_keyframe_selection_requires_plain_text_description(tmp_path: Path, selection: object) -> None:
     memory = _keyframe_memory(tmp_path)
-    output = memory.canonicalize_planner_output(
-        {
-            **_first_plan_output(),
-            "keyframe_save": {"observation_id": "initial", "description": "Candidate caption."},
-        },
-        first_plan=True,
-    )
-    assert output["keyframe_save"] == "initial"
-
-
-def test_keyframe_description_is_required_by_policy(tmp_path: Path) -> None:
-    memory = _sequence_keyframe_memory(tmp_path)
-    memory.commit_first_plan(
-        task_goal="Track the containers.",
-        planner_output={**_first_plan_output(), "keyframe_save": None},
-    )
-
-    with pytest.raises(ValueError, match="description is required"):
-        memory.save_keyframe_selection(
-            keyframe_save="overall_1",
-            observation_paths={"overall_1": "/episode/frames/0001.png"},
+    with pytest.raises(ValueError, match=r"keyframe_save|keyframe description"):
+        memory.canonicalize_planner_output(
+            {**_first_plan_output(), "keyframe_save": selection},
+            first_plan=True,
         )
 
 
-def test_sequence_keyframe_allows_reused_window_id_at_a_new_path(
+def test_sequence_keyframe_allows_reused_window_id_in_a_new_call(
     tmp_path: Path,
 ) -> None:
     memory = _sequence_keyframe_memory(tmp_path)
@@ -772,21 +754,41 @@ def test_sequence_keyframe_allows_reused_window_id_at_a_new_path(
     )
 
     memory.save_keyframe_selection(
-        keyframe_save="current_front",
-        observation_paths={"current_front": "/episode/call_1/current.png"},
-        description="The containers begin moving.",
+        keyframe_save={"observation_id": "current_front", "description": "The containers begin moving."},
+        observation_ids={"current_front"},
+        capture_context="planning call 1",
     )
     state = memory.save_keyframe_selection(
-        keyframe_save="current_front",
-        observation_paths={"current_front": "/episode/call_2/current.png"},
-        description="The containers settle in new positions.",
+        keyframe_save={"observation_id": "current_front", "description": "The containers settle in new positions."},
+        observation_ids={"current_front"},
+        capture_context="planning call 2",
     )
 
     saved = state["persistent_facts"]["keyframes"]["container_tracking"]
-    assert [item["image_path"] for item in saved] == [
-        "/episode/call_1/current.png",
-        "/episode/call_2/current.png",
-    ]
+    assert [item["capture_context"] for item in saved] == ["planning call 1", "planning call 2"]
+
+
+def test_legacy_keyframe_image_reference_is_dropped_on_load_and_write(tmp_path: Path) -> None:
+    memory = _keyframe_memory(tmp_path)
+    state = memory.commit_first_plan(
+        task_goal="Pick the highlighted cube.",
+        planner_output={**_first_plan_output(), "keyframe_save": None},
+    )
+    state["persistent_facts"]["keyframes"] = {
+        "highlight_reveal": {
+            "observation_id": "initial",
+            "description": "The highlighted cube was red.",
+            "image": "<image>",
+            "image_path": "/old/call_0/initial.png",
+        }
+    }
+    memory.state_store.save(state)
+    state = memory.update_persistent_facts({"note": "The next action is ready."})
+    assert state["persistent_facts"]["keyframes"]["highlight_reveal"] == {
+        "observation_id": "initial",
+        "description": "The highlighted cube was red.",
+    }
+    assert "image_path" not in memory.state_store.path.read_text(encoding="utf-8")
 
 
 def test_incomplete_retains_current_subgoal_and_increments_attempt(

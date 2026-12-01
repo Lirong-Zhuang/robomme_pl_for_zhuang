@@ -60,6 +60,7 @@ from harness.prompts.init_prompt import DIRECT_INIT_PROMPT_VERSION
 from harness.task_memory import SubgoalResolver
 from harness.task_memory import TaskMemory
 from harness.vlm_client import AgenticVLMClient
+from harness.vlm_client import ImageInput
 from oracle_plus.action_runtime import OraclePlusPlannerRuntime
 from robomme import robomme_env
 from robomme.env_record_wrapper import BenchmarkEnvBuilder
@@ -396,7 +397,10 @@ def _append_vlm_developer_call(
                 "observation_ids": _observation_ids(planner_inputs),
             },
             "prompt": _jsonable(attempt.get("messages", [])),
-            "images": _jsonable(attempt.get("images", [])),
+            "images": [
+                image if isinstance(image, str) else "(in-memory observation)"
+                for image in attempt.get("images", [])
+            ],
             "completed_subgoals": _jsonable(
                 planner_inputs.get("task_state", [])
             ),
@@ -595,42 +599,38 @@ def _task_goal(info: Mapping[str, Any]) -> str:
     return value.strip()
 
 
-def _save_observation(
-    directory: Path,
+def _prepare_observation(
+    directory: Path | None,
     *,
     observation_id: str,
     pair: tuple[np.ndarray, np.ndarray],
     include_wrist: bool,
+    images_by_ref: dict[str, ImageInput],
 ) -> dict[str, Any]:
-    directory.mkdir(parents=True, exist_ok=True)
-    overall_path = (directory / f"{observation_id}_overall.png").resolve()
-    iio.imwrite(overall_path, pair[0])
-    result: dict[str, Any] = {
-        "observation_id": observation_id,
-        "overall": {
-            "image": "<image>",
-            "image_path": str(overall_path),
-            "image_ref": observation_id,
-        },
-    }
-    if include_wrist:
-        wrist_path = (directory / f"{observation_id}_wrist.png").resolve()
-        iio.imwrite(wrist_path, pair[1])
-        result["wrist"] = {
-            "image": "<image>",
-            "image_path": str(wrist_path),
-            "image_ref": f"{observation_id}_wrist",
-        }
+    result: dict[str, Any] = {"observation_id": observation_id}
+    views = ("overall", "wrist") if include_wrist else ("overall",)
+    if directory is not None:
+        directory.mkdir(parents=True, exist_ok=True)
+    for view, rgb in zip(views, pair):
+        image_ref = observation_id if view == "overall" else f"{observation_id}_wrist"
+        if directory is None:
+            images_by_ref[image_ref] = iio.imwrite("<bytes>", rgb, extension=".png")
+        else:
+            path = (directory / f"{observation_id}_{view}.png").resolve()
+            iio.imwrite(path, rgb)
+            images_by_ref[image_ref] = str(path)
+        result[view] = {"image": "<image>", "image_ref": image_ref}
     return result
 
 
-def _save_observation_window(
-    directory: Path,
+def _prepare_observation_window(
+    directory: Path | None,
     *,
     pairs: list[tuple[np.ndarray, np.ndarray]],
     prefix: str,
     include_wrist: bool,
     current_last: bool,
+    images_by_ref: dict[str, ImageInput],
 ) -> list[dict[str, Any]]:
     result = []
     for index, pair in enumerate(pairs):
@@ -640,31 +640,32 @@ def _save_observation_window(
             else f"{prefix}_{index}_front"
         )
         result.append(
-            _save_observation(
+            _prepare_observation(
                 directory,
                 observation_id=observation_id,
                 pair=pair,
                 include_wrist=include_wrist,
+                images_by_ref=images_by_ref,
             )
         )
     return result
 
 
-def _collect_images(value: Any) -> list[str]:
-    paths: list[str] = []
+def _collect_images(value: Any, images_by_ref: Mapping[str, ImageInput]) -> list[ImageInput]:
+    images: list[ImageInput] = []
     if isinstance(value, Mapping):
         if value.get("image") == "<image>":
-            image_path = value.get("image_path")
-            if not isinstance(image_path, str):
-                raise ValueError("an <image> object is missing image_path")
-            paths.append(image_path)
+            image_ref = value.get("image_ref")
+            if not isinstance(image_ref, str) or image_ref not in images_by_ref:
+                raise ValueError("an <image> object must reference a live observation")
+            images.append(images_by_ref[image_ref])
         for key, child in value.items():
-            if key not in {"image", "image_path"}:
-                paths.extend(_collect_images(child))
+            if key not in {"image", "image_ref"}:
+                images.extend(_collect_images(child, images_by_ref))
     elif isinstance(value, (list, tuple)):
         for child in value:
-            paths.extend(_collect_images(child))
-    return paths
+            images.extend(_collect_images(child, images_by_ref))
+    return images
 
 
 def _render_value(value: Any) -> str:
@@ -678,14 +679,15 @@ def _build_planner_messages(
     *,
     prompt_name: str,
     inputs: Mapping[str, Any],
+    images_by_ref: Mapping[str, ImageInput],
     point_coordinate_space: str,
     contracts: GroundingContractRegistry,
     resolver: SubgoalResolver,
-) -> tuple[list[dict[str, str]], list[str]]:
+) -> tuple[list[dict[str, str]], list[ImageInput]]:
     prompt = task_config["vlm_prompts"][prompt_name]
     template = prompt["user_prompt_template"]
     rendered: dict[str, str] = {}
-    image_paths: list[str] = []
+    images: list[ImageInput] = []
     formatter = string.Formatter()
     retained_keyframes = inputs.get("retained_keyframes")
     for _, field_name, _, _ in formatter.parse(template):
@@ -694,19 +696,23 @@ def _build_planner_messages(
         if field_name not in inputs:
             raise ValueError(f"planner input is missing {field_name!r}")
         rendered[field_name] = _render_value(inputs[field_name])
-        image_paths.extend(_collect_images(inputs[field_name]))
+        if field_name in {
+            "current_observations", "subgoal_start_observations", "recent_observations", "current_observation",
+        }:
+            images.extend(_collect_images(inputs[field_name], images_by_ref))
+        else:
+            rendered[field_name] = rendered[field_name].replace("<image>", r"\u003cimage>")
         if field_name == "saved_keyframe" and retained_keyframes:
             rendered[field_name] += (
-                "\n\nSaved evidence from other keyframe policies\n"
-                + _render_value(retained_keyframes)
+                "\n\nSaved text descriptions from other keyframe policies\n"
+                + _render_value(retained_keyframes).replace("<image>", r"\u003cimage>")
             )
-            image_paths.extend(_collect_images(retained_keyframes))
     user_prompt = template.format_map(rendered)
     placeholder_count = user_prompt.count("<image>")
-    if placeholder_count != len(image_paths):
+    if placeholder_count != len(images):
         raise ValueError(
             f"planner prompt has {placeholder_count} image placeholders but "
-            f"{len(image_paths)} paths"
+            f"{len(images)} live images"
         )
     system_prompt = render_grounding_prompt(
         prompt["system_prompt"], task_config["subgoals"], contracts.contract, point_coordinate_space
@@ -715,13 +721,15 @@ def _build_planner_messages(
     system_prompt += "\n\n" + render_subgoal_arguments(resolver, first_plan=first_plan)
     if "keyframe_policy" in inputs:
         system_prompt += (
-            "\n\nUse the labeled keyframes from all supplied policies for planning. "
-            "Each label identifies when that image was captured relative to execution. "
-            "A transient cue shown in an earlier keyframe still counts as observed "
-            "after it disappears from the current view. "
-            "Apply keyframe_save only to the current keyframe_policy. "
-            "Set keyframe_save to one supplied observation ID string or JSON null. "
-            "Return keyframe_save=null when capture_available is false."
+            "\n\nUse the supplied text descriptions from all keyframe policies as long-term memory. "
+            "Use the capture context and description to track evidence after a cue disappears. "
+            "For keyframe_save, follow this runtime format even if a template gives an older format: "
+            'return {"observation_id":"<exact current-call candidate ID>","description":"<plain text>"} '
+            "when the active policy has capture available and an eligible observation exists. "
+            "Follow keyframe_policy.description_instruction using visible task-relevant evidence "
+            "from the selected observation, including identity, position and correspondence as relevant. "
+            "Return JSON null if no candidate qualifies or capture_available is false. "
+            "Use the separate top-level description only for follow-up verification."
         )
     if first_plan:
         video_config = task_config.get("planning", {}).get("video_subgoal_list")
@@ -739,7 +747,7 @@ def _build_planner_messages(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
-        image_paths,
+        images,
     )
 
 
@@ -756,13 +764,6 @@ def _active_keyframe_policy(memory: TaskMemory) -> int:
         if policy["capture_mode"] == "sequence" and len(value) < policy["frame_count"]:
             return index
     return len(memory.keyframe_policies) - 1
-
-
-def _observation_path_map(values: list[dict[str, Any]]) -> dict[str, str]:
-    return {
-        item["observation_id"]: item["overall"]["image_path"]
-        for item in values
-    }
 
 
 def _keyframe_capture_context(
@@ -790,16 +791,16 @@ def _keyframe_capture_context(
 def _validate_keyframe_candidate(
     output: Mapping[str, Any],
     policy: Mapping[str, Any],
-    observation_paths: Mapping[str, str],
+    observation_ids: set[str],
 ) -> None:
     selected = output.get("keyframe_save")
-    if (
-        isinstance(selected, str)
-        and policy.get("capture_available")
-        and selected not in observation_paths
-    ):
+    if selected is None:
+        return
+    if not policy.get("capture_available"):
+        raise ValueError("keyframe_save must be null when capture_available is false")
+    if selected["observation_id"] not in observation_ids:
         raise ValueError(
-            f"keyframe_save must be one of {list(observation_paths)} or null; got {selected!r}"
+            f"keyframe_save.observation_id must be one of {sorted(observation_ids)}"
         )
 
 
@@ -848,6 +849,7 @@ def _validate_next_grounding(
 def _grasp_repair(
     client: AgenticVLMClient,
     inputs: Mapping[str, Any],
+    images_by_ref: Mapping[str, ImageInput],
     coordinate_space: str,
     episode_deadline: float,
     record_attempt: Any,
@@ -877,7 +879,7 @@ def _grasp_repair(
                 f"Grasp: {output['next_subgoal']}\n{grasp_requirements(contract)}\n{_render_value(context)}"
             )},
         ]
-        images = _collect_images(context)
+        images = _collect_images(context, images_by_ref)
         reply, raw, latency, request_latency = client.infer_json(
             messages=messages, images=images, planning_phase="in_task_planning",
             timeout_seconds=_remaining_episode_seconds(episode_deadline),
@@ -922,7 +924,7 @@ def _infer_and_commit(
     *,
     client: AgenticVLMClient,
     messages: list[dict[str, str]],
-    images: list[str],
+    images: list[ImageInput],
     attempts: int,
     planning_phase: str,
     validate_and_commit: Any,
@@ -1067,66 +1069,6 @@ def _write_information_source_artifacts(
                 "persistent_facts": state.get("persistent_facts", {}),
             },
         )
-
-
-def _describe_keyframe(
-    *,
-    client: AgenticVLMClient,
-    policy: Mapping[str, Any],
-    observation: Mapping[str, Any],
-    attempts: int,
-    episode_deadline: float | None = None,
-    attempt_callback: Any | None = None,
-) -> str:
-    instruction = policy.get("description_instruction")
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "Describe one saved visual observation. Return JSON only with "
-                "exactly one non-empty field named description. Follow the "
-                "user's evidence instruction and do not infer hidden state."
-            ),
-        },
-        {
-            "role": "user",
-            "content": (
-                f"Evidence instruction: {instruction}\n\n"
-                "Observation:\n"
-                f"{_render_value(observation)}"
-            ),
-        },
-    ]
-    images = _collect_images(observation)
-    description: str | None = None
-
-    def validate(output: dict[str, Any], _attempt: int) -> None:
-        nonlocal description
-        value = next(
-            (
-                output.get(key)
-                for key in ("description", "caption", "summary")
-                if output.get(key) is not None
-            ),
-            None,
-        )
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError("keyframe description must be non-empty")
-        description = value.strip()
-
-    _infer_and_commit(
-        client=client,
-        messages=messages,
-        images=images,
-        attempts=attempts,
-        planning_phase="auxiliary",
-        validate_and_commit=validate,
-        episode_deadline=episode_deadline,
-        attempt_callback=attempt_callback,
-    )
-    if description is None:
-        raise AssertionError("keyframe description was not produced")
-    return description
 
 
 def _generate_task_config(
@@ -1474,13 +1416,15 @@ def run_episode(
         initial_pairs = _sample_pairs(
             _observation_pairs(obs), args.max_initial_observations
         )
-        call_dir = episode_dir / "call_0"
-        initial_observations = _save_observation_window(
+        call_dir = None if memory.uses_keyframes else episode_dir / "call_0"
+        initial_images_by_ref: dict[str, ImageInput] = {}
+        initial_observations = _prepare_observation_window(
             call_dir,
             pairs=initial_pairs,
             prefix="initial",
             include_wrist=include_wrist,
             current_last=True,
+            images_by_ref=initial_images_by_ref,
         )
         policy_index = _active_keyframe_policy(memory)
         first_inputs = memory.build_first_planning_inputs(
@@ -1492,6 +1436,7 @@ def run_episode(
             task_config,
             prompt_name="first_planning",
             inputs=first_inputs,
+            images_by_ref=initial_images_by_ref,
             point_coordinate_space=args.vlm_point_coordinate_space,
             contracts=contracts,
             resolver=memory.resolver,
@@ -1503,11 +1448,11 @@ def run_episode(
                 f"but the runtime produced {image_shape}"
             )
 
-        initial_paths = _observation_path_map(initial_observations)
+        initial_ids = {item["observation_id"] for item in initial_observations}
 
         def commit_first(output: dict[str, Any], _attempt: int) -> None:
             _canonicalize_planner_subgoals(memory, output, first_plan=True)
-            _validate_keyframe_candidate(output, first_inputs.get("keyframe_policy", {}), initial_paths)
+            _validate_keyframe_candidate(output, first_inputs.get("keyframe_policy", {}), initial_ids)
             _validate_next_grounding(
                 memory,
                 contracts,
@@ -1533,7 +1478,8 @@ def run_episode(
             )
 
         repair_first_grasp = _grasp_repair(
-            client, first_inputs, args.vlm_point_coordinate_space, episode_deadline, record_first_attempt,
+            client, first_inputs, initial_images_by_ref,
+            args.vlm_point_coordinate_space, episode_deadline, record_first_attempt,
         )
         first_output, raw, latency, request_latency = _infer_and_commit(
             client=client,
@@ -1545,48 +1491,16 @@ def run_episode(
             attempt_callback=record_first_attempt,
             episode_deadline=episode_deadline,
         )
-        if memory.uses_keyframes:
-            selected_id = first_output.get("keyframe_save")
-            selected = next(
-                (
-                    item
-                    for item in initial_observations
-                    if item["observation_id"] == selected_id
-                ),
-                None,
-            )
-            if selected is not None:
-                keyframe_log_inputs = {
-                    "current_observation": selected,
-                    "task_state": [],
-                }
-
-                def record_keyframe_attempt(attempt: dict[str, Any]) -> None:
-                    _append_vlm_developer_call(
-                        vlm_log_path,
-                        vlm_developer_calls,
-                        simulator_frame=first_call_frame,
-                        planner_inputs=keyframe_log_inputs,
-                        attempt=attempt,
-                    )
-
-                description = _describe_keyframe(
-                    client=client,
-                    policy=memory.keyframe_policies[policy_index],
-                    observation=selected,
-                    attempts=args.planner_attempts,
-                    episode_deadline=episode_deadline,
-                    attempt_callback=record_keyframe_attempt,
-                )
-            else:
-                description = None
+        selection = first_output.get("keyframe_save")
+        if selection is not None:
             memory.save_keyframe_selection(
-                keyframe_save=selected_id,
-                observation_paths=initial_paths,
-                description=description,
+                keyframe_save=selection,
+                observation_ids=initial_ids,
                 policy_index=policy_index,
-                capture_context=_keyframe_capture_context(selected_id, planning_call=0),
+                capture_context=_keyframe_capture_context(selection["observation_id"], planning_call=0),
             )
+        initial_images_by_ref.clear()
+        del images
         _write_information_source_artifacts(memory, source_dir)
         first_resolution = _decision_summary(memory, first_output)
         record["decisions"].append(
@@ -1765,19 +1679,22 @@ def run_episode(
                 current_pair = final_pair
                 break
 
-            call_dir = episode_dir / f"call_{decision_index}"
-            start_observation = _save_observation(
+            call_dir = None if memory.uses_keyframes else episode_dir / f"call_{decision_index}"
+            followup_images_by_ref: dict[str, ImageInput] = {}
+            start_observation = _prepare_observation(
                 call_dir,
                 observation_id="subgoal_start_front",
                 pair=current_pair,
                 include_wrist=include_wrist,
+                images_by_ref=followup_images_by_ref,
             )
-            observation_window = _save_observation_window(
+            observation_window = _prepare_observation_window(
                 call_dir,
                 pairs=list(recent_pairs),
                 prefix="recent",
                 include_wrist=include_wrist,
                 current_last=True,
+                images_by_ref=followup_images_by_ref,
             )
             sliding_observations = observation_window[:-1]
             current_observation = observation_window[-1]
@@ -1799,19 +1716,20 @@ def run_episode(
                 task_config,
                 prompt_name="followup_planning",
                 inputs=follow_inputs,
+                images_by_ref=followup_images_by_ref,
                 point_coordinate_space=args.vlm_point_coordinate_space,
                 contracts=contracts,
                 resolver=memory.resolver,
             )
 
-            followup_paths = _observation_path_map(
-                [start_observation, *sliding_observations, current_observation]
-            )
+            followup_ids = {
+                item["observation_id"] for item in [start_observation, *observation_window]
+            }
 
             def commit_followup(output: dict[str, Any], _attempt: int) -> None:
                 _canonicalize_planner_subgoals(memory, output, first_plan=False)
                 _validate_keyframe_candidate(
-                    output, follow_inputs.get("keyframe_policy", {}), followup_paths,
+                    output, follow_inputs.get("keyframe_policy", {}), followup_ids,
                 )
                 if (
                     execution["action_name"] in NON_REPEATABLE_RELEASE_ACTIONS
@@ -1848,7 +1766,8 @@ def run_episode(
                 )
 
             repair_followup_grasp = _grasp_repair(
-                client, follow_inputs, args.vlm_point_coordinate_space, episode_deadline, record_followup_attempt,
+                client, follow_inputs, followup_images_by_ref,
+                args.vlm_point_coordinate_space, episode_deadline, record_followup_attempt,
             )
             output, raw, latency, request_latency = _infer_and_commit(
                 client=client,
@@ -1860,22 +1779,20 @@ def run_episode(
                 attempt_callback=record_followup_attempt,
                 episode_deadline=episode_deadline,
             )
-            if memory.uses_keyframes:
+            selection = output.get("keyframe_save")
+            if selection is not None:
                 memory.save_keyframe_selection(
-                    keyframe_save=output.get("keyframe_save"),
-                    observation_paths=followup_paths,
-                    description=(
-                        output.get("description")
-                        if output.get("keyframe_save") is not None
-                        else None
-                    ),
+                    keyframe_save=selection,
+                    observation_ids=followup_ids,
                     policy_index=policy_index,
                     capture_context=_keyframe_capture_context(
-                        output.get("keyframe_save"),
+                        selection["observation_id"],
                         planning_call=decision_index,
                         executed_subgoal_key=execution["subgoal_key"],
                     ),
                 )
+            followup_images_by_ref.clear()
+            del images
             _write_information_source_artifacts(memory, source_dir)
             resolution = _decision_summary(memory, output)
             record["decisions"].append(

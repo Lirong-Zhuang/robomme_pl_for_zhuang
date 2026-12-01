@@ -85,6 +85,23 @@ def _required_string(name: str, value: Any) -> str:
     return value.strip()
 
 
+def _keyframe_description(value: Any) -> str:
+    description = _required_string("keyframe description", value)
+    if re.search(r"<image>|data:image/|!\[[^\]]*\]\(", description, re.IGNORECASE):
+        raise ValueError("keyframe description must be plain text")
+    return description
+
+
+def _task_state_field_parts(field_path: str) -> list[str]:
+    path = _required_string("field_path", field_path)
+    parts = path.split(".")
+    if len(parts) < 2 or parts[0] != "persistent_facts":
+        raise ValueError("task-state field path must start with 'persistent_facts.'")
+    if any(not _SUBGOAL_KEY_PATTERN.fullmatch(part) for part in parts[1:]):
+        raise ValueError(f"invalid task-state field path: {field_path!r}")
+    return parts
+
+
 def _json_copy(value: Any) -> Any:
     """Return a JSON-compatible deep copy and reject non-JSON values."""
 
@@ -473,6 +490,9 @@ class TaskMemory:
                 raise ValueError(
                     f"keyframes[{index}].save_description must be true"
                 )
+            field_path = _required_string(f"keyframes[{index}].task_state_field", policy.get("task_state_field"))
+            _task_state_field_parts(field_path)
+            policy["task_state_field"] = field_path
         self.keyframe_policies = keyframe_policies
         self.resolver = SubgoalResolver(task_config, allowed_action_names)
         self.state_store = TaskStateStore(self.episode_dir / "task_state.json")
@@ -499,7 +519,20 @@ class TaskMemory:
         return cls(episode_dir, task_config, allowed_action_names)
 
     def load_state(self) -> dict[str, Any]:
-        return self.state_store.load()
+        state = self.state_store.load()
+        self._normalize_keyframe_facts(state)
+        return state
+
+    def _normalize_keyframe_facts(self, state: dict[str, Any]) -> None:
+        # Older episodes stored the description alongside an image reference.
+        # Project those records onto the text format before reuse or rewriting.
+        for policy in self.keyframe_policies:
+            target = state
+            *parents, field = policy["task_state_field"].split(".")
+            for part in parents:
+                target = target.get(part) if isinstance(target, dict) else None
+            if isinstance(target, dict) and field in target:
+                target[field] = self._text_keyframe_value(target[field], policy)
 
     @property
     def uses_keyframes(self) -> bool:
@@ -548,16 +581,7 @@ class TaskMemory:
             expected_fields.add(_KEYFRAME_SAVE_FIELD)
         output = {key: output.get(key) for key in expected_fields}
         if self.uses_keyframes:
-            selected_keyframe = output.get(_KEYFRAME_SAVE_FIELD)
-            if (
-                isinstance(selected_keyframe, Mapping)
-                and set(selected_keyframe) <= {"observation_id", "description"}
-                and isinstance(selected_keyframe.get("observation_id"), str)
-            ):
-                selected_keyframe = selected_keyframe["observation_id"]
-            if isinstance(selected_keyframe, str):
-                selected_keyframe = selected_keyframe.strip()
-                output[_KEYFRAME_SAVE_FIELD] = selected_keyframe or None
+            output[_KEYFRAME_SAVE_FIELD] = self._keyframe_selection(output)
 
         status = output.get("status")
         if isinstance(status, str):
@@ -658,6 +682,8 @@ class TaskMemory:
             self._new_instance(resolved, number=index + 1)
             for index, resolved in enumerate(resolved_sequence)
         ]
+        facts = {"persistent_facts": _json_copy(dict(persistent_facts or {}))}
+        self._normalize_keyframe_facts(facts)
         plan_id = "plan-0001"
         event = self.event_log.append(
             "plan_created",
@@ -685,7 +711,7 @@ class TaskMemory:
             "progress": {
                 "completed_subgoal_ids": [],
             },
-            "persistent_facts": _json_copy(dict(persistent_facts or {})),
+            **facts,
             "last_action": None,
             "last_verification": None,
             "event_cursor": event["event_id"],
@@ -942,29 +968,25 @@ class TaskMemory:
     def save_keyframe_selection(
         self,
         *,
-        keyframe_save: str | None,
-        observation_paths: Mapping[str, str],
-        description: str | None = None,
+        keyframe_save: Mapping[str, Any] | None,
+        observation_ids: set[str],
         policy_index: int = 0,
         overwrite: bool = False,
         capture_context: str | None = None,
     ) -> dict[str, Any]:
-        """Resolve one VLM observation ID and retain its trusted image address.
-
-        The VLM returns only an ID from the observation candidates supplied by the
-        execution loop. The loop later calls this method with its trusted ID-to-path
-        mapping. This method stores the resolved reference in the configured compact
-        task-state field; it does not copy or move the image file itself.
-        Once a policy is full, later selections are logged and ignored
-        unless overwrite is explicitly requested.
-        """
+        """Retain a text description of a supplied observation in its policy field."""
 
         state = self._required_state()
         if keyframe_save is None:
             return _json_copy(state)
         if not self.uses_keyframes:
             raise ValueError("task config does not enable keyframe saving")
-        observation_id = _required_string("keyframe_save", keyframe_save)
+        selection = self._validated_keyframe_selection(keyframe_save)
+        observation_id = selection["observation_id"]
+        if observation_id not in observation_ids:
+            raise ValueError(
+                f"keyframe_save is not a supplied observation ID: {observation_id!r}"
+            )
         if not isinstance(policy_index, int) or not (
             0 <= policy_index < len(self.keyframe_policies)
         ):
@@ -1000,29 +1022,10 @@ class TaskMemory:
             self.state_store.save(state)
             return _json_copy(state)
 
-        if not isinstance(observation_paths, Mapping):
-            raise ValueError("observation_paths must be an ID-to-path object")
-        try:
-            image_path = _required_string(
-                f"observation_paths[{observation_id!r}]",
-                observation_paths[observation_id],
-            )
-        except KeyError as error:
-            raise ValueError(
-                f"keyframe_save is not a supplied observation ID: {observation_id!r}"
-            ) from error
-        if description is None:
-            raise ValueError(
-                "description is required for every saved keyframe observation"
-            )
-        record = {
-            "observation_id": observation_id,
-            "image_path": image_path,
-            "description": _required_string("description", description),
-            "policy_index": policy_index,
-        }
+        record = dict(selection, policy_index=policy_index)
         if capture_context is not None:
-            record["capture_context"] = _required_string("capture_context", capture_context)
+            capture_context = _required_string("capture_context", capture_context)
+            record["capture_context"] = capture_context
 
         if capture_mode == "sequence":
             if overwrite:
@@ -1038,13 +1041,13 @@ class TaskMemory:
             for saved_record in records:
                 if (
                     saved_record.get("observation_id") == observation_id
-                    and saved_record.get("image_path") == image_path
+                    and saved_record.get("capture_context") == capture_context
                 ):
                     if saved_record == record:
                         return _json_copy(state)
                     raise RuntimeError(
                         "keyframe observation is already saved with different "
-                        f"content: {observation_id!r} at {image_path!r}"
+                        f"content: {observation_id!r} ({capture_context})"
                     )
             records.append(record)
             return self.set_task_state_field(
@@ -1065,9 +1068,10 @@ class TaskMemory:
     ) -> dict[str, Any]:
         state = self._required_state()
         state["persistent_facts"].update(_json_copy(dict(facts)))
+        self._normalize_keyframe_facts(state)
         event = self.event_log.append(
             "persistent_facts_updated",
-            facts=dict(facts),
+            facts={key: state["persistent_facts"][key] for key in facts},
         )
         state["event_cursor"] = event["event_id"]
         self.state_store.save(state)
@@ -1087,14 +1091,8 @@ class TaskMemory:
         log so the full provenance remains available for recovery.
         """
 
-        path = _required_string("field_path", field_path)
-        parts = path.split(".")
-        if len(parts) < 2 or parts[0] != "persistent_facts":
-            raise ValueError(
-                "task-state field path must start with 'persistent_facts.'"
-            )
-        if any(not part or not _SUBGOAL_KEY_PATTERN.fullmatch(part) for part in parts[1:]):
-            raise ValueError(f"invalid task-state field path: {field_path!r}")
+        parts = _task_state_field_parts(field_path)
+        path = ".".join(parts)
 
         state = self._required_state()
         target = state["persistent_facts"]
@@ -1106,11 +1104,12 @@ class TaskMemory:
                 )
             target = child
         target[parts[-1]] = _json_copy(value)
+        self._normalize_keyframe_facts(state)
 
         event = self.event_log.append(
             "task_state_field_updated",
             field_path=path,
-            value=value,
+            value=self._task_state_field_value(state, path),
             source=_required_string("source", source),
         )
         state["event_cursor"] = event["event_id"]
@@ -1149,36 +1148,11 @@ class TaskMemory:
         if saved is None:
             return None
 
-        def observation_input(item: Mapping[str, Any], label: str) -> dict[str, Any]:
-            context = item.get("capture_context")
-            reference = {}
-            if context:
-                reference["reference"] = (
-                    f"Use keyframe {label} as earlier visual evidence. "
-                    f"This frame was captured {context}."
-                )
-            return {
-                **reference,
-                "observation_id": item.get("observation_id"),
-                "image": "<image>",
-                "image_path": _required_string("saved keyframe image_path", item.get("image_path")),
-                "description": item.get("description"),
-            }
+        def observation_input(item: Mapping[str, Any]) -> dict[str, Any]:
+            return {key: item[key] for key in ("description", "capture_context") if key in item}
 
-        label = field_path.rsplit(".", 1)[-1]
         if policy["capture_mode"] == "sequence":
-            if not isinstance(saved, list):
-                raise ValueError(
-                    f"saved keyframe sequence must be a list: {field_path}"
-                )
-            observations = []
-            for index, item in enumerate(saved):
-                if not isinstance(item, Mapping):
-                    raise ValueError(
-                        f"saved keyframe sequence item must be an object: "
-                        f"{field_path}[{index}]"
-                    )
-                observations.append(observation_input(item, f"{label}[{index}]"))
+            observations = [observation_input(item) for item in saved]
             frame_count = policy["frame_count"]
             return {
                 "task_config_ref": f"task_config.keyframes[{policy_index}]",
@@ -1190,31 +1164,52 @@ class TaskMemory:
                 "stop_when": policy["stop_when"],
                 "observations": observations,
             }
-        if not isinstance(saved, Mapping):
-            raise ValueError(f"saved keyframe must be an object: {field_path}")
         return {
             "task_config_ref": f"task_config.keyframes[{policy_index}]",
             "task_state_ref": field_path,
-            **observation_input(saved, label),
+            **observation_input(saved),
         }
 
-    def _keyframe_selection(self, planner_output: Mapping[str, Any]) -> str | None:
-        if not self.uses_keyframes:
-            return None
+    def _keyframe_selection(self, planner_output: Mapping[str, Any]) -> dict[str, str] | None:
         value = planner_output.get(_KEYFRAME_SAVE_FIELD)
+        if not self.uses_keyframes or value is None:
+            return None
+        return self._validated_keyframe_selection(value)
+
+    @staticmethod
+    def _validated_keyframe_selection(value: Any) -> dict[str, str]:
+        if not isinstance(value, Mapping) or set(value) != {"observation_id", "description"}:
+            raise ValueError("keyframe_save must be null or an object with observation_id and description")
+        return {
+            "observation_id": _required_string("keyframe_save.observation_id", value["observation_id"]),
+            "description": _keyframe_description(value["description"]),
+        }
+
+    @staticmethod
+    def _text_keyframe_value(value: Any, policy: Mapping[str, Any]) -> Any:
+        def text_record(item: Any) -> dict[str, Any]:
+            if not isinstance(item, Mapping):
+                raise ValueError("saved keyframe must be a description object")
+            record = {"description": _keyframe_description(item.get("description"))}
+            for field in ("observation_id", "capture_context"):
+                if field in item:
+                    record[field] = _required_string(field, item[field])
+            if type(item.get("policy_index")) is int:
+                record["policy_index"] = item["policy_index"]
+            return record
+
         if value is None:
             return None
-        return _required_string(_KEYFRAME_SAVE_FIELD, value)
+        if policy["capture_mode"] == "single":
+            return text_record(value)
+        if not isinstance(value, list):
+            raise ValueError("saved keyframe sequence must be a list of descriptions")
+        return [text_record(item) for item in value]
 
     @staticmethod
     def _task_state_field_value(state: Mapping[str, Any], field_path: str) -> Any:
-        parts = field_path.split(".")
-        if len(parts) < 2 or parts[0] != "persistent_facts":
-            raise ValueError(
-                "task-state field path must start with 'persistent_facts.'"
-            )
         value: Any = state
-        for part in parts:
+        for part in _task_state_field_parts(field_path):
             if not isinstance(value, Mapping) or part not in value:
                 return None
             value = value[part]

@@ -262,9 +262,10 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
             self.assertIn("withdrawal", prompt)
 
     def test_direct_prompt_version_is_distinct(self) -> None:
-        self.assertTrue(DIRECT_INIT_PROMPT_VERSION.endswith("_direct_json_v1"))
+        self.assertTrue(DIRECT_INIT_PROMPT_VERSION.endswith("_direct_json_v2"))
 
     def test_video_repick_example_retains_both_followup_sources(self) -> None:
+        selection = {"observation_id": "current_front", "description": "Three green cubes in a row."}
         resources = Path(__file__).resolve().parents[1] / "resources"
         catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())
         path = resources / "task_config_examples" / "task_goal_plus_video_subgoal_list_and_keyframe.json"
@@ -278,7 +279,7 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
             for item, arguments in zip(
                 config["subgoals"],
                 (
-                    {"identity": "the leftmost cube in the saved reference frame", "ordinal": "first"},
+                    {"identity": "the leftmost cube identified by the saved reference description", "ordinal": "first"},
                     {"ordinal": "first"},
                     {},
                 ),
@@ -299,14 +300,12 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
                         "image_ref": "current_front",
                         "targets": {"object": {"point_xy": [80, 120], "color_hint": "green"}},
                     },
-                    "keyframe_save": "current_front",
+                    "keyframe_save": selection,
                 },
             )
-            image_path = "/episode/call_0/current_front_overall.png"
             memory.save_keyframe_selection(
-                keyframe_save="current_front",
-                observation_paths={"current_front": image_path},
-                description="Three green cubes in a row.",
+                keyframe_save=selection,
+                observation_ids={"current_front"},
             )
             inputs = memory.build_followup_inputs(
                 verification_parameters=config["verification"],
@@ -316,7 +315,7 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
             )
         self.assertEqual(inputs["video_subgoal_list"], sequence)
         self.assertEqual(inputs["keyframe_policy"]["capture_mode"], "single")
-        self.assertEqual(inputs["saved_keyframe"]["image_path"], image_path)
+        self.assertNotIn("image_path", inputs["saved_keyframe"])
         self.assertEqual(inputs["saved_keyframe"]["description"], "Three green cubes in a row.")
 
     def test_init_prompt_allows_complementary_structural_examples(self) -> None:

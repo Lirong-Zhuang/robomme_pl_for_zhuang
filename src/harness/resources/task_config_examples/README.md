@@ -5,7 +5,7 @@ retained, rather than by task name:
 
 - `task_goal_only.json`
 - `task_goal_plus_video_subgoal_list.json`
-- `task_goal_plus_keyframes_single_reference.json` for one saved frame
+- `task_goal_plus_keyframes_single_reference.json` for one saved description
 - `task_goal_plus_keyframes.json` for evidence that spans multiple events
 
 Use this index to infer the sources the current task needs, then consult the
@@ -88,11 +88,20 @@ Video-derived facts and keyframe descriptions declare a `task_state_field` under
 the same update to the detailed event log.
 
 Only configs with a non-empty `keyframes` list add `keyframe_save` to every first
-and follow-up planner result. Its value is either `null` or an exact observation ID
-supplied by the execution loop. `TaskMemory.save_keyframe_selection()` validates
-that ID against the loop's trusted ID-to-image-path mapping and stores the resolved
-image reference at the configured `task_state_field`. It never accepts a VLM-invented
-path and does not copy or move the underlying image file.
+and follow-up planner result. Its value is either `null` or an object such as
+`{"observation_id":"current_front","description":"The red cube is under the left cover."}`.
+The ID must come from the current planning call. The text must follow the policy's
+`description_instruction` and preserve the visible identities, positions, and
+relationships needed later. Follow-up `description` is separate and explains
+the current action's verification result.
+
+`TaskMemory.save_keyframe_selection()` retains the description with capture
+metadata in the configured `task_state_field`. Keyframe entries in
+`task_state.json`, `task_events.jsonl`, and `keyframes.json` contain no image
+attachments or paths. With a keyframe policy active, the runner sends live
+candidate images from memory and creates no planning-observation PNGs. Existing
+states with image references reuse their descriptions on load. The next state
+write drops those references.
 
 Use multiple keyframes (a `sequence` or several `single` policies) only when
 both conditions hold:
@@ -136,12 +145,12 @@ this runtime object directly from the applicable `task_config.keyframes[index]`
 entry and adds a `task_config_ref` such as `task_config.keyframes[0]`. Consequently,
 the exact `save_when`, view, capture, description, and destination settings are
 visible in every relevant user message without relying on a system-prompt paraphrase.
-The runtime marks whether that policy can still accept a save. Once full, further
-save requests are logged and ignored without interrupting execution.
-They additionally receive `{saved_keyframe}` explicitly: `null` before capture. A
-single policy then receives one retained image-placeholder reference, trusted image
-path, observation ID, and description. A sequence policy receives its ordered saved
-observations and descriptions together with `saved_count`, the frame-count upper
+The runtime marks in `capture_available` whether that policy can still accept a
+save. The planner must return `null` if capture is unavailable.
+These prompts additionally receive `{saved_keyframe}`, which is `null` before
+capture. A single policy receives one description and its capture context.
+A sequence policy receives its ordered descriptions and capture contexts
+together with `saved_count`, the frame-count upper
 bound, and the stop condition. Saved evidence from other policies is supplied
 alongside that input when available. Video-list configs similarly receive the locked ordered list as
 `{video_subgoal_list}` on every follow-up call. Their system prompts mark these
@@ -181,8 +190,8 @@ previously covered a requested cube.
    unavailable from the goal, ordinary runtime observations, or other retained
    sources. Examples include the strategy, subgoal order, and target identity.
    Encode those facts in the ordered subgoal list for later calls.
-3. Include `keyframes` when a frame from the initial demonstration or live execution
-   preserves task-relevant visual evidence needed later for planning or verification.
+3. Include `keyframes` when the initial demonstration or live execution supplies
+   task-relevant visual evidence that needs to be described for later planning or verification.
 
 For each proposed source, ask which required decision would lack evidence if
 that source were omitted. Combine sources only when each fills a gap.
@@ -218,17 +227,17 @@ correspondence and its execution-start grasp reference in the ordered list.
 ### `task_goal_plus_keyframes_single_reference.json` — represented by PickHighlight
 
 PickHighlight automatically displays white disks beneath target cubes during
-an early episode window. One `single` policy preserves the first supplied
-overall frame that clearly shows the disks and the cubes they mark. Verify the
+an early episode window. One `single` policy describes the disks and the cubes
+they mark in the first overall frame that clearly shows them. Verify the
 button press from the downward press in the wrist process frames and the
 gripper's withdrawal in a later frame. The disks identify the pickup targets.
-When the final frame has lost the disks, save the matching process frame in
+When the final frame has lost the disks, describe the matching process frame in
 the same call.
 
 ### `task_goal_plus_keyframes.json` — represented by ButtonUnmaskSwap
 
-ButtonUnmaskSwap requires two kinds of eval-time visual memory. One transient view
-preserves the colored-cube positions before visually similar containers hide them.
+ButtonUnmaskSwap requires two kinds of text memory. A description records the
+colored-cube positions before visually similar containers hide them.
 The containers then swap while the cubes remain hidden, so an ordered sequence must
 propagate each initial identity to its final container position. The worked config
 therefore demonstrates both a single policy and a sequence policy under the same
@@ -237,8 +246,8 @@ therefore demonstrates both a single policy and a sequence policy under the same
 Apply both conditions above before transferring this sequence pattern. The
 relevant change is the explicitly described relocation of the already covered
 targets. Capture the initial reference before the cover hides the target.
-For the later relocation, retain matching process frames as soon
-as the motion is visible and preserve the first settled frame as the sequence end.
+For the later relocation, describe the visible movement in order and include the
+first settled positions at the end of the sequence.
 
 These files are also gold/reference outputs and end-to-end smoke-test fixtures. For
 an inference experiment, select a structural example based on the needed evidence
