@@ -19,7 +19,7 @@ import os
 import re
 import string
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from datetime import timezone
@@ -27,6 +27,10 @@ from pathlib import Path
 from typing import Any
 
 from .grounding import normalize_vlm_grounding
+from .scene_memory import MEMORY_UPDATE_FIELD
+from .scene_memory import SCENE_MEMORY_CONFIG_VERSION
+from .scene_memory import validate_memory_update
+from .scene_memory import validate_scene_memory_policy
 
 
 _ACCEPTANCE_STATES = {"completed", "incomplete", "failed"}
@@ -449,6 +453,10 @@ class TaskMemory:
         self.episode_dir.mkdir(parents=True, exist_ok=True)
         self.task_config = _json_copy(task_config)
         self.task_config_hash = _config_hash(task_config)
+        self.scene_memory_policy = (
+            validate_scene_memory_policy(self.task_config.get("scene_memory_policy"))
+            if self.task_config.get("schema_version") == SCENE_MEMORY_CONFIG_VERSION else None
+        )
         planning = self.task_config.get("planning", {})
         if planning and not isinstance(planning, Mapping):
             raise ValueError("task_config.planning must be an object")
@@ -539,6 +547,10 @@ class TaskMemory:
         return bool(self.keyframe_policies)
 
     @property
+    def uses_scene_memory(self) -> bool:
+        return self.scene_memory_policy is not None
+
+    @property
     def uses_video_subgoal_list(self) -> bool:
         return "video_subgoal_list" in self.information_sources
 
@@ -561,6 +573,8 @@ class TaskMemory:
             )
             inputs["keyframe_policy"]["capture_available"] = True
             inputs["saved_keyframe"] = None
+        if self.uses_scene_memory:
+            inputs.update(self._scene_memory_inputs([]))
         return inputs
 
     def canonicalize_planner_output(
@@ -574,12 +588,14 @@ class TaskMemory:
         if not isinstance(planner_output, Mapping):
             raise ValueError("planner output must be an object")
         output = _json_copy(dict(planner_output))
-        expected_fields = set(
+        expected_fields = self._expected_output_fields(
             _FIRST_PLAN_FIELDS if first_plan else _FOLLOWUP_FIELDS
         )
-        if self.uses_keyframes:
-            expected_fields.add(_KEYFRAME_SAVE_FIELD)
+        if self.uses_scene_memory and MEMORY_UPDATE_FIELD not in output:
+            raise ValueError("planner output must explicitly include memory_update, using null when absent")
         output = {key: output.get(key) for key in expected_fields}
+        if self.uses_scene_memory:
+            output[MEMORY_UPDATE_FIELD] = validate_memory_update(output[MEMORY_UPDATE_FIELD])
         if self.uses_keyframes:
             output[_KEYFRAME_SAVE_FIELD] = self._keyframe_selection(output)
 
@@ -652,17 +668,15 @@ class TaskMemory:
         task_goal: str,
         planner_output: Mapping[str, Any],
         persistent_facts: Mapping[str, Any] | None = None,
+        observation_ids: Sequence[str] = (),
     ) -> dict[str, Any]:
         if self.load_state():
             raise RuntimeError("first plan cannot be committed after state exists")
         expected_fields = self._expected_output_fields(_FIRST_PLAN_FIELDS)
         if set(planner_output) != expected_fields:
-            suffix = ", and keyframe_save" if self.uses_keyframes else ""
             raise ValueError(
-                "first planner output must contain exactly subgoal_sequence, "
-                f"next_subgoal_key, next_subgoal, arguments, grounding{suffix}"
+                f"first planner output must contain exactly {sorted(expected_fields)}"
             )
-        keyframe_save = self._keyframe_selection(planner_output)
         grounding = normalize_vlm_grounding(planner_output.get("grounding"))
 
         raw_sequence = planner_output.get("subgoal_sequence")
@@ -684,6 +698,12 @@ class TaskMemory:
         ]
         facts = {"persistent_facts": _json_copy(dict(persistent_facts or {}))}
         self._normalize_keyframe_facts(facts)
+        memory_fields = {_KEYFRAME_SAVE_FIELD: self._keyframe_selection(planner_output)}
+        if self.uses_scene_memory:
+            facts["persistent_facts"]["scene_memory"] = []
+            memory_fields = self._record_scene_update(
+                facts, planner_output, observation_ids, planning_call=0,
+            )
         plan_id = "plan-0001"
         event = self.event_log.append(
             "plan_created",
@@ -691,7 +711,7 @@ class TaskMemory:
             task_goal=_required_string("task_goal", task_goal),
             subgoal_sequence=sequence,
             grounding=grounding,
-            keyframe_save=keyframe_save,
+            **memory_fields,
         )
         state = {
             "schema_version": _TASK_STATE_SCHEMA_VERSION,
@@ -814,6 +834,9 @@ class TaskMemory:
     def commit_followup(
         self,
         planner_output: Mapping[str, Any],
+        *,
+        observation_ids: Sequence[str] = (),
+        planning_call: int | None = None,
     ) -> dict[str, Any]:
         state = self._required_state()
         current = state.get("current_subgoal")
@@ -821,12 +844,9 @@ class TaskMemory:
             raise RuntimeError("cannot commit follow-up after STOP")
         expected_fields = self._expected_output_fields(_FOLLOWUP_FIELDS)
         if set(planner_output) != expected_fields:
-            suffix = ", and keyframe_save" if self.uses_keyframes else ""
             raise ValueError(
-                "follow-up output must contain exactly status, description, "
-                f"next_subgoal_key, next_subgoal, arguments, grounding{suffix}"
+                f"follow-up output must contain exactly {sorted(expected_fields)}"
             )
-        keyframe_save = self._keyframe_selection(planner_output)
         grounding = normalize_vlm_grounding(planner_output.get("grounding"))
 
         status = _verified_followup_status(planner_output.get("status"))
@@ -851,6 +871,12 @@ class TaskMemory:
                     "incomplete status must retain the current subgoal and arguments"
                 )
 
+        memory_fields = {_KEYFRAME_SAVE_FIELD: self._keyframe_selection(planner_output)}
+        if self.uses_scene_memory:
+            memory_fields = self._record_scene_update(
+                state, planner_output, observation_ids, planning_call=planning_call,
+                observed_subgoal_key=current["subgoal_key"],
+            )
         next_instance = self._transition_state(
             state=state,
             status=status,
@@ -866,7 +892,7 @@ class TaskMemory:
             description=description,
             next_subgoal=next_instance,
             grounding=grounding,
-            keyframe_save=keyframe_save,
+            **memory_fields,
         )
         state["last_verification"] = {
             "event_id": event["event_id"],
@@ -892,9 +918,9 @@ class TaskMemory:
         if execution is None:
             raise RuntimeError("cannot build follow-up inputs after STOP")
         if current_observation is None:
-            if self.uses_keyframes:
+            if self.uses_keyframes or self.uses_scene_memory:
                 raise ValueError(
-                    "keyframe tasks require a separately identified current_observation"
+                    "memory-capable tasks require a separately identified current_observation"
                 )
             if not isinstance(recent_observations, (list, tuple)) or not recent_observations:
                 raise ValueError("follow-up inputs require current_observation")
@@ -941,7 +967,33 @@ class TaskMemory:
                 }
                 for item in state["plan"]["sequence"]
             ]
+        if self.uses_scene_memory:
+            inputs.update(self._scene_memory_inputs(state["persistent_facts"]["scene_memory"]))
         return inputs
+
+    def _scene_memory_inputs(self, entries: Any) -> dict[str, Any]:
+        return {
+            "scene_memory_policy": _json_copy(self.scene_memory_policy),
+            "scene_memory": _json_copy(entries),
+        }
+
+    @staticmethod
+    def _record_scene_update(
+        state: dict[str, Any],
+        planner_output: Mapping[str, Any],
+        observation_ids: Sequence[str],
+        *,
+        planning_call: int | None,
+        observed_subgoal_key: str | None = None,
+    ) -> dict[str, Any]:
+        update = validate_memory_update(planner_output[MEMORY_UPDATE_FIELD], observation_ids=observation_ids)
+        if update is None:
+            return {MEMORY_UPDATE_FIELD: None}
+        if type(planning_call) is not int or planning_call < 0:
+            raise ValueError("a saved memory update requires a valid planning call index")
+        entry = dict(update, planning_call=planning_call, observed_subgoal_key=observed_subgoal_key)
+        state["persistent_facts"]["scene_memory"].append(entry)
+        return {MEMORY_UPDATE_FIELD: entry}
 
     @staticmethod
     def _completed_subgoal_history(state: Mapping[str, Any]) -> list[str]:
@@ -1121,6 +1173,8 @@ class TaskMemory:
 
     def _expected_output_fields(self, base_fields: set[str]) -> set[str]:
         fields = set(base_fields)
+        if self.uses_scene_memory:
+            fields.add(MEMORY_UPDATE_FIELD)
         if self.uses_keyframes:
             fields.add(_KEYFRAME_SAVE_FIELD)
         return fields

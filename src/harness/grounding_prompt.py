@@ -109,6 +109,7 @@ def render_followup_output(
     contract_for: Callable[[str], Mapping[str, Any]],
     *,
     uses_keyframes: bool,
+    uses_scene_memory: bool = False,
 ) -> str:
     lines = [
         "Follow-up response",
@@ -133,6 +134,8 @@ def render_followup_output(
         }
         if uses_keyframes:
             example["keyframe_save"] = None
+        if uses_scene_memory:
+            example["memory_update"] = None
         lines.extend((
             "Example only. Choose the actual status and next action from the observations.",
             json.dumps(example, ensure_ascii=False, separators=(",", ":")),

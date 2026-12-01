@@ -13,6 +13,7 @@ from harness.init_planning import prepare_generated_task_config
 from harness.init_planning import validate_task_config
 from harness.prompts import build_task_init_messages
 from harness.prompts.init_prompt import DIRECT_INIT_PROMPT_VERSION
+from harness.scene_memory import SCENE_MEMORY_CONFIG_VERSION
 from harness.task_memory import SubgoalResolver
 from harness.task_memory import TaskMemory
 
@@ -124,8 +125,8 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         self.assertNotIn("Use the provided read tool", system)
         self.assertNotIn("call the provided write tool", system)
         self.assertNotIn("Available tools:", user)
-        self.assertIn("Return the complete task_config.v1 JSON", system)
-        self.assertIn("No filesystem write tool is available", system)
+        self.assertIn("Generate one reusable task_config.v2 JSON object", system)
+        self.assertIn("scene_memory_policy", system)
 
     def test_direct_prompt_embeds_all_required_resources(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -135,20 +136,15 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
             )
 
         user = messages[1]["content"]
-        self.assertEqual(user.count("<read_result path="), 5)
+        self.assertEqual(user.count("<read_result path="), 6)
         self.assertIn("action_catalog.v2", user)
-        self.assertIn("task_goal_only.json", user)
-        self.assertIn("task_goal_plus_video_subgoal_list.json", user)
-        self.assertNotIn('task_goal_plus_keyframes.json">', user)
-        self.assertIn("task_goal_plus_keyframes_single_reference.json", user)
-        self.assertNotIn("task_goal_plus_video_subgoal_list_and_keyframe.json", user)
+        for filename in ("binfill.json", "pickhighlight.json", "buttonunmaskswap.json", "movecube.json"):
+            self.assertIn(f'{filename}">', user)
+        self.assertNotIn('videorepick.json">', user)
         final_check = user.rsplit("</read_result>", 1)[1]
-        self.assertIn("explicit later scene transition", final_check)
-        self.assertIn("capture_mode=single and frame_count=1", final_check)
-        self.assertIn("must be empty or contain exactly one policy", final_check)
         self.assertIn("the colored cubes are visible; the containers then return", final_check)
-        self.assertIn("each of vlm_prompts.first_planning and vlm_prompts.followup_planning", final_check)
-        self.assertIn("arguments.grasp_reference", messages[0]["content"])
+        self.assertNotIn("Documented later change:", final_check)
+        self.assertIn("normalized_1000", messages[0]["content"])
 
     def test_direct_prompt_includes_multi_keyframe_example_with_source_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -159,7 +155,7 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
 
         user = messages[1]["content"]
         self.assertEqual(user.count("<read_result path="), 6)
-        self.assertIn('task_goal_plus_keyframes.json">', user)
+        self.assertIn('buttonunmaskswap.json">', user)
         self.assertIn('"some containers swap positions"', user.rsplit("</read_result>", 1)[1])
 
     def test_init_validation_requires_evidence_for_both_forms_of_multi_capture(self) -> None:
@@ -262,7 +258,7 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
             self.assertIn("withdrawal", prompt)
 
     def test_direct_prompt_version_is_distinct(self) -> None:
-        self.assertTrue(DIRECT_INIT_PROMPT_VERSION.endswith("_direct_json_v2"))
+        self.assertTrue(DIRECT_INIT_PROMPT_VERSION.endswith("_direct_json_v3"))
 
     def test_video_repick_example_retains_both_followup_sources(self) -> None:
         selection = {"observation_id": "current_front", "description": "Three green cubes in a row."}
@@ -318,23 +314,50 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         self.assertNotIn("image_path", inputs["saved_keyframe"])
         self.assertEqual(inputs["saved_keyframe"]["description"], "Three green cubes in a row.")
 
-    def test_init_prompt_allows_complementary_structural_examples(self) -> None:
+    def test_init_prompt_uses_one_schema_independently_of_examples(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             direct, _ = build_init_planning_messages(
                 task_name="VideoUnmask",
                 output_path=Path(directory) / "VideoUnmask.json",
             )
-        tool = build_task_init_messages(
-            task_name="VideoUnmask",
-            action_candidates_path="/resources/action_catalog.json",
-            task_config_examples_index_path="/resources/README.md",
-            task_config_output_path="/output/VideoUnmask.json",
-        )
+            without_examples, _ = build_init_planning_messages(
+                task_name="VideoUnmask",
+                output_path=Path(directory) / "VideoUnmask.json",
+                use_examples=False,
+            )
+        self.assertEqual(direct[0], without_examples[0])
+        self.assertNotIn("movecube.json", without_examples[1]["content"])
 
-        for messages in (direct, tool):
-            self.assertIn("consult multiple structural examples as needed", messages[0]["content"])
-            self.assertIn("Use both only if omitting either leaves a gap", messages[0]["content"])
-        self.assertIn("use complementary structure from multiple examples", direct[1]["content"])
+    def test_scene_memory_examples_share_runtime_contract(self) -> None:
+        resources = Path(__file__).resolve().parents[1] / "resources"
+        catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text(encoding="utf-8"))
+        for task, rule_count in (
+            ("BinFill", 0), ("PickHighlight", 1), ("ButtonUnmaskSwap", 2), ("MoveCube", 1), ("VideoRepick", 2),
+        ):
+            with self.subTest(task=task):
+                path = resources / "task_config_examples" / f"{task.casefold()}.json"
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                config = validate_task_config(raw, catalog, task_name=task)
+                self.assertEqual(config["schema_version"], SCENE_MEMORY_CONFIG_VERSION)
+                self.assertEqual(len(config["scene_memory_policy"]["rules"]), rule_count)
+                self.assertNotIn("information_sources", config["planning"])
+                self.assertNotIn("keyframes", config)
+                for prompt in config["vlm_prompts"].values():
+                    self.assertIn("{scene_memory_policy}", prompt["user_prompt_template"])
+                    self.assertIn("{scene_memory}", prompt["user_prompt_template"])
+                    self.assertNotIn("{saved_keyframe}", prompt["user_prompt_template"])
+                if task == "PickHighlight":
+                    self.assertIn("normalized_1000", config["scene_memory_policy"]["rules"][0]["summary_instruction"])
+                if task == "MoveCube":
+                    self.assertIn("steps in order", config["scene_memory_policy"]["rules"][0]["summary_instruction"])
+
+    def test_scene_memory_config_requires_a_description_instruction(self) -> None:
+        resources = Path(__file__).resolve().parents[1] / "resources"
+        catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text(encoding="utf-8"))
+        raw = json.loads((resources / "task_config_examples" / "pickhighlight.json").read_text(encoding="utf-8"))
+        raw["scene_memory_policy"]["rules"][0]["summary_instruction"] = ""
+        with self.assertRaisesRegex(ValueError, "summary_instruction"):
+            validate_task_config(raw, catalog, task_name="PickHighlight")
 
     def test_tool_prompt_transport_remains_available(self) -> None:
         messages = build_task_init_messages(

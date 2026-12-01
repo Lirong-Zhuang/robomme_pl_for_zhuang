@@ -14,11 +14,8 @@ cd "$REPO_ROOT"
 # Evaluation configuration: task names, episodes, repeats, and run identity
 # =============================================================================
 
-# RoboMME task categories according to information source:
-# Task goal only: BinFill, StopCube, PickXtimes, SwingXtimes,  
-# Task goal + video list: MoveCube, VideoUnmask, VideoRepick, VideoPlaceButton, VideoPlaceOrder, InsertPeg, PatternLock, RouteStick，VideoUnmaskSwap,
-# Task goal + single keyframe description: PickHighlight, ButtonUnmask,
-# Task goal + keyframe description sequence: ButtonUnmaskSwap,
+# All tasks use the same text scene-memory interface. Init planning generates
+# task-specific rules for what to retain from live changes or demonstrations.
 # Use ALL to run every RoboMME task, or provide a comma-separated subset.
 TASKS="${TASKS:-BinFill, PickXtimes, SwingXtimes}"
 
@@ -35,8 +32,13 @@ MAX_DECISIONS=50
 # Hard wall-clock limit for each episode, including planning, grounding,
 # execution, and verification correction calls.
 MAX_EPISODE_SECONDS=600
+# Default sent to init planning when generating the task config.
 HISTORY_SIZE=3
 HISTORY_STRIDE=16
+# Optional follow-up overrides. Each window includes the final observation.
+# Leave blank to use TaskConfig. Overall needs at least 1; wrist 0 disables it.
+OVERALL_HISTORY_SIZE="${OVERALL_HISTORY_SIZE:-}"
+WRIST_HISTORY_SIZE="${WRIST_HISTORY_SIZE:-}"
 MAX_INITIAL_OBSERVATIONS=16
 PLANNER_ATTEMPTS=3
 DEPTH_SCALE=0.001
@@ -207,6 +209,14 @@ if ((NUM_EPISODES < 1 || NUM_REPEATS < 1 || MAX_STEPS < 1 || MAX_DECISIONS < 1 |
     echo "ERROR: all episode, step, history, attempt, and resolution values must be positive." >&2
     exit 1
 fi
+if [[ -n "$OVERALL_HISTORY_SIZE" && ! "$OVERALL_HISTORY_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: OVERALL_HISTORY_SIZE must be a positive integer or empty." >&2
+    exit 1
+fi
+if [[ -n "$WRIST_HISTORY_SIZE" && ! "$WRIST_HISTORY_SIZE" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: WRIST_HISTORY_SIZE must be a non-negative integer or empty." >&2
+    exit 1
+fi
 for required_command in lsof curl; do
     if ! command -v "$required_command" &>/dev/null; then
         echo "ERROR: required command '$required_command' was not found." >&2
@@ -298,6 +308,12 @@ args=(
     "$overwrite_arg"
     "$examples_arg"
 )
+if [[ -n "$OVERALL_HISTORY_SIZE" ]]; then
+    args+=(--overall-history-size "$OVERALL_HISTORY_SIZE")
+fi
+if [[ -n "$WRIST_HISTORY_SIZE" ]]; then
+    args+=(--wrist-history-size "$WRIST_HISTORY_SIZE")
+fi
 
 # =============================================================================
 # Managed F2G and Qwen services
@@ -341,6 +357,7 @@ echo "Agentic tasks: $TASKS"
 echo "Episodes: ${EPISODE_IDS:-0..$((NUM_EPISODES - 1))}"
 echo "Repeats: $NUM_REPEATS"
 echo "Per-episode wall-clock limit: ${MAX_EPISODE_SECONDS}s"
+echo "Follow-up history windows: overall=${OVERALL_HISTORY_SIZE:-task config}, wrist=${WRIST_HISTORY_SIZE:-task config}"
 echo "Result directory: $SAVE_DIR/$RUN_NAME"
 echo "vLLM local-media root: $RUN_MEDIA_ROOT"
 echo "Environments: VLM=$VLM_MAMBA_ENV, F2G=$F2G_MAMBA_ENV, eval=$EVAL_MAMBA_ENV"

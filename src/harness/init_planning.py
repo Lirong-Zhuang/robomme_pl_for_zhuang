@@ -11,7 +11,12 @@ from typing import Any
 from .prompts import build_task_init_messages
 from .prompts import get_task_description
 from .prompts import VerificationDefaults
+from .scene_memory import SCENE_MEMORY_CONFIG_VERSION
+from .scene_memory import SCENE_MEMORY_FIRST_TEMPLATE
+from .scene_memory import SCENE_MEMORY_FOLLOWUP_TEMPLATE
+from .scene_memory import validate_scene_memory_policy
 from .task_memory import SubgoalResolver
+from .verification_window import VerificationWindow
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -29,28 +34,11 @@ EXAMPLES_INDEX_PATH = (
     / "harness"
     / "resources"
     / "task_config_examples"
-    / "README.md"
+    / "scene_memory.md"
 )
-MULTI_KEYFRAME_EXAMPLE_PATH = EXAMPLES_INDEX_PATH.parent / "task_goal_plus_keyframes.json"
-COMMON_EXAMPLE_PATHS = tuple(
+SCENE_MEMORY_EXAMPLE_PATHS = tuple(
     EXAMPLES_INDEX_PATH.parent / filename
-    for filename in (
-        "task_goal_only.json",
-        "task_goal_plus_video_subgoal_list.json",
-        "task_goal_plus_keyframes_single_reference.json",
-    )
-)
-KEYFRAME_EVIDENCE_FINAL_CHECK = (
-    "\n\nFinal check for this task only\n"
-    "Read the current task description and operational notes again after reading the examples. "
-    "Find an explicit later scene transition in that current task text before adding multiple keyframes. "
-    "A cover returning to the table to hide a target is the initial covering event. "
-    "For a task that only describes this covering event and asks you to retrieve the target, "
-    "use exactly one pre-cover policy with capture_mode=single and frame_count=1 when a description is needed. "
-    "Include a sequence only if the current task text separately describes what moves or changes "
-    "after the initial event and multiple times must be retained to resolve the target. "
-    "Apply the same restriction to capture conditions and ordering rules. "
-    "Return the complete task_config.v1 JSON."
+    for filename in ("binfill.json", "pickhighlight.json", "buttonunmaskswap.json", "movecube.json")
 )
 REQUIRED_TOP_LEVEL_FIELDS = {
     "schema_version",
@@ -90,40 +78,20 @@ def _load_json(path: Path) -> dict[str, Any]:
     return value
 
 
-def task_config_example_paths(task_name: str) -> tuple[Path, ...]:
-    if get_task_description(task_name).multi_keyframe_evidence is None:
-        return COMMON_EXAMPLE_PATHS
-    return (*COMMON_EXAMPLE_PATHS, MULTI_KEYFRAME_EXAMPLE_PATH)
-
-
-def keyframe_evidence_constraint(task_name: str) -> str:
+def _scene_memory_evidence(task_name: str) -> str:
     description = get_task_description(task_name)
-    constraint = ["\n\nKeyframe policy limit for the current task"]
-    if description.multi_keyframe_evidence is None:
-        constraint.append(
-            "The task description provides no separate scene transition that justifies "
-            "text descriptions from multiple views. The keyframes list must be empty or contain exactly "
-            "one policy with capture_mode=single and frame_count=1."
-        )
-    else:
-        constraint.append(
-            f"Documented later change: {json.dumps(description.multi_keyframe_evidence)}. "
-            "Describe multiple views only if this event requires them for a later decision. "
-            "For a demonstration event, use the video-derived list when it is sufficient."
-        )
+    evidence = ["\n\nDerive the memory rules from this task's own evidence."]
     if description.keyframe_reference_evidence is not None:
-        constraint.append(
+        evidence.append(
             f"Documented reference cue: {json.dumps(description.keyframe_reference_evidence)}. "
-            "If saving the initial reference, use this cue in save_when, description_instruction, "
-            "and both runtime prompts. Describe the earliest supplied frame where the cue "
-            "identifies the target, in the same call. Use the example for structure only."
+            "Describe the earliest supplied observation that reveals the transient identity."
         )
-    constraint.append(
-        "Before returning the JSON, match planning.information_sources to keyframes and the other "
-        "sources used. Include both system_prompt and user_prompt_template in each of "
-        "vlm_prompts.first_planning and vlm_prompts.followup_planning."
-    )
-    return "\n".join(constraint)
+    if description.multi_keyframe_evidence is not None:
+        evidence.append(
+            f"Documented later change: {json.dumps(description.multi_keyframe_evidence)}. "
+            "Describe cross-time correspondence when this change affects a later decision."
+        )
+    return "\n".join(evidence)
 
 
 def build_init_planning_messages(
@@ -166,7 +134,7 @@ def build_init_planning_messages(
                 "</read_result>",
             )
         )
-        for path in task_config_example_paths(task_name):
+        for path in SCENE_MEMORY_EXAMPLE_PATHS:
             if path.name not in index_text:
                 raise ValueError(f"profile index does not list {path.name}")
             resources.extend(
@@ -179,9 +147,7 @@ def build_init_planning_messages(
                 )
             )
     messages[1]["content"] += "\n".join(resources)
-    if use_examples:
-        messages[1]["content"] += KEYFRAME_EVIDENCE_FINAL_CHECK
-    messages[1]["content"] += keyframe_evidence_constraint(task_name)
+    messages[1]["content"] += _scene_memory_evidence(task_name)
     if any("<image>" in message["content"] for message in messages):
         raise ValueError("init planning must not contain image placeholders")
     return messages, action_catalog
@@ -190,7 +156,10 @@ def build_init_planning_messages(
 def prepare_generated_task_config(
     config: Mapping[str, Any], action_catalog: Mapping[str, Any], *, task_name: str
 ) -> dict[str, Any]:
-    """Fill a missing input template using the runtime contract, then validate."""
+    """Prepare a task config for the runtime, including legacy imports."""
+
+    if config.get("schema_version") == SCENE_MEMORY_CONFIG_VERSION:
+        return validate_task_config(config, action_catalog, task_name=task_name)
 
     prompts = config.get("vlm_prompts")
     followup = prompts.get("followup_planning") if isinstance(prompts, Mapping) else None
@@ -235,13 +204,19 @@ def validate_task_config(
 ) -> dict[str, Any]:
     """Validate the same runtime contracts exercised by the standalone test."""
 
-    if set(config) != REQUIRED_TOP_LEVEL_FIELDS:
+    schema = config.get("schema_version")
+    if schema not in {"task_config.v1", SCENE_MEMORY_CONFIG_VERSION}:
+        raise ValueError(f"unsupported task config schema_version: {schema!r}")
+    uses_scene_memory = schema == SCENE_MEMORY_CONFIG_VERSION
+    expected_fields = (
+        (REQUIRED_TOP_LEVEL_FIELDS - {"keyframes"}) | {"scene_memory_policy"}
+        if uses_scene_memory else REQUIRED_TOP_LEVEL_FIELDS
+    )
+    if set(config) != expected_fields:
         raise ValueError(
             "task config top-level fields mismatch; "
-            f"expected={sorted(REQUIRED_TOP_LEVEL_FIELDS)}, got={sorted(config)}"
+            f"expected={sorted(expected_fields)}, got={sorted(config)}"
         )
-    if config.get("schema_version") != "task_config.v1":
-        raise ValueError("task config schema_version must be task_config.v1")
     if action_catalog.get("schema_version") != "action_catalog.v2":
         raise ValueError("init planning requires action_catalog.v2")
     actions = action_catalog.get("actions")
@@ -259,48 +234,53 @@ def validate_task_config(
     planning = config.get("planning")
     if not isinstance(planning, Mapping):
         raise ValueError("planning must be an object")
-    sources = planning.get("information_sources")
-    if (
-        not isinstance(sources, list)
-        or not sources
-        or len(sources) != len(set(sources))
-        or not set(sources) <= ALLOWED_INFORMATION_SOURCES
-    ):
-        raise ValueError("planning.information_sources is invalid")
-    if planning.get("task_goal_sufficient") != (sources == ["task_goal"]):
-        raise ValueError("planning.task_goal_sufficient disagrees with sources")
-    video_plan = planning.get("video_subgoal_list")
-    if "video_subgoal_list" in sources:
-        if not isinstance(video_plan, Mapping) or any(
-            not isinstance(video_plan.get(field), str) or not video_plan[field].strip()
-            for field in ("description_instruction", "task_state_field")
+    if uses_scene_memory:
+        if set(planning) != {"ordering_rules", "stop_condition"}:
+            raise ValueError("planning must contain only ordering_rules and stop_condition")
+        ordering_rules = planning["ordering_rules"]
+        if not isinstance(ordering_rules, list) or any(
+            not isinstance(rule, str) or not rule.strip() for rule in ordering_rules
         ):
-            raise ValueError(
-                "planning.video_subgoal_list requires description_instruction and task_state_field"
-            )
-    elif video_plan is not None:
-        raise ValueError("planning.video_subgoal_list requires the video_subgoal_list source")
+            raise ValueError("planning.ordering_rules must be a list of non-empty strings")
+        if not isinstance(planning["stop_condition"], str) or not planning["stop_condition"].strip():
+            raise ValueError("planning.stop_condition must be a non-empty string")
+        config = dict(config, scene_memory_policy=validate_scene_memory_policy(config["scene_memory_policy"]))
     verification = config.get("verification")
     if not isinstance(verification, Mapping):
         raise ValueError("verification must be an object")
     if verification.get("interval_unit") != "frame":
         raise ValueError("verification interval_unit must be frame")
-    if not isinstance(verification.get("k"), int) or verification["k"] < 1:
+    if type(verification.get("k")) is not int or verification["k"] < 1:
         raise ValueError("verification.k must be a positive integer")
-    if not isinstance(verification.get("interval"), int):
-        raise ValueError("verification.interval must be an integer")
+    if type(verification.get("interval")) is not int or verification["interval"] < 1:
+        raise ValueError("verification.interval must be a positive integer")
+    VerificationWindow.from_task_config(verification)
     prompts = config.get("vlm_prompts")
     if not isinstance(prompts, Mapping) or set(prompts) != {
         "first_planning",
         "followup_planning",
     }:
         raise ValueError("vlm_prompts must define first_planning and followup_planning")
+    if uses_scene_memory:
+        templates = {"first_planning": SCENE_MEMORY_FIRST_TEMPLATE, "followup_planning": SCENE_MEMORY_FOLLOWUP_TEMPLATE}
+        effective_prompts = {}
+        for name, template in templates.items():
+            prompt = prompts[name]
+            if not isinstance(prompt, Mapping) or set(prompt) not in (
+                {"system_prompt"}, {"system_prompt", "user_prompt_template"},
+            ):
+                raise ValueError(f"{name} must provide a task-specific system_prompt")
+            effective_prompts[name] = dict(prompt, user_prompt_template=template)
+        prompts = effective_prompts
+        config = dict(config, vlm_prompts=prompts)
     prompt_fields = {"system_prompt", "user_prompt_template"}
     for name in ("first_planning", "followup_planning"):
         prompt = prompts[name]
         if not isinstance(prompt, Mapping):
             raise ValueError(f"{name} must be an object with fields {sorted(prompt_fields)}")
-        if set(prompt) != prompt_fields:
+        if set(prompt) != prompt_fields or any(
+            not isinstance(value, str) or not value.strip() for value in prompt.values()
+        ):
             raise ValueError(
                 f"{name} prompt fields mismatch: missing={sorted(prompt_fields - set(prompt))}, "
                 f"unexpected={sorted(set(prompt) - prompt_fields)}"
@@ -337,6 +317,75 @@ def validate_task_config(
             raise ValueError(f"{name} system prompt omits a subgoal key")
         if tokens & action_names != selected_action_names:
             raise ValueError(f"{name} system prompt action mappings are inconsistent")
+    if not uses_scene_memory:
+        _validate_legacy_sources(config, planning, prompts, task_name, enforce_keyframe_scene_evidence)
+    object_roles = config.get("object_roles")
+    if not isinstance(object_roles, list) or any(
+        not isinstance(item, Mapping)
+        or set(item) != {"role", "identity"}
+        for item in object_roles
+    ):
+        raise ValueError("object_roles must contain role/identity objects")
+    task_notes = config.get("task_notes")
+    if not isinstance(task_notes, list) or not all(
+        isinstance(note, str) and note.strip() for note in task_notes
+    ):
+        raise ValueError("task_notes must contain non-empty strings")
+    if task_name and task_name.casefold() == "movecube":
+        roles_text = json.dumps(object_roles, ensure_ascii=False).casefold()
+        for description in (
+            "purple circular disk",
+            "small compact block",
+            "long thin object",
+        ):
+            if description not in roles_text:
+                raise ValueError(f"MoveCube object_roles omit {description!r}")
+    if task_name and task_name.casefold() == "buttonunmaskswap":
+        expected_button_subgoals = {
+            "press_first_button": "press the first button",
+            "press_second_button": "press the second button",
+        }
+        actual_button_subgoals = {
+            item["subgoal_key"]: item["template"]
+            for item in subgoals
+            if item["action_name"] == "solve_button"
+        }
+        if actual_button_subgoals != expected_button_subgoals:
+            raise ValueError(
+                "ButtonUnmaskSwap must define fixed press_first_button and "
+                "press_second_button subgoals without ordinal arguments"
+            )
+    return json.loads(json.dumps(config, ensure_ascii=False))
+
+
+def _validate_legacy_sources(
+    config: Mapping[str, Any],
+    planning: Mapping[str, Any],
+    prompts: Mapping[str, Any],
+    task_name: str | None,
+    enforce_keyframe_scene_evidence: bool,
+) -> None:
+    sources = planning.get("information_sources")
+    if (
+        not isinstance(sources, list)
+        or not sources
+        or len(sources) != len(set(sources))
+        or not set(sources) <= ALLOWED_INFORMATION_SOURCES
+    ):
+        raise ValueError("planning.information_sources is invalid")
+    if planning.get("task_goal_sufficient") != (sources == ["task_goal"]):
+        raise ValueError("planning.task_goal_sufficient disagrees with sources")
+    video_plan = planning.get("video_subgoal_list")
+    if "video_subgoal_list" in sources:
+        if not isinstance(video_plan, Mapping) or any(
+            not isinstance(video_plan.get(field), str) or not video_plan[field].strip()
+            for field in ("description_instruction", "task_state_field")
+        ):
+            raise ValueError(
+                "planning.video_subgoal_list requires description_instruction and task_state_field"
+            )
+    elif video_plan is not None:
+        raise ValueError("planning.video_subgoal_list requires the video_subgoal_list source")
     keyframes = config.get("keyframes")
     if not isinstance(keyframes, list):
         raise ValueError("keyframes must be a list")
@@ -400,40 +449,3 @@ def validate_task_config(
         raise ValueError(
             f"followup_planning placeholders mismatch: {sorted(actual_followup)}"
         )
-    object_roles = config.get("object_roles")
-    if not isinstance(object_roles, list) or any(
-        not isinstance(item, Mapping)
-        or set(item) != {"role", "identity"}
-        for item in object_roles
-    ):
-        raise ValueError("object_roles must contain role/identity objects")
-    task_notes = config.get("task_notes")
-    if not isinstance(task_notes, list) or not all(
-        isinstance(note, str) and note.strip() for note in task_notes
-    ):
-        raise ValueError("task_notes must contain non-empty strings")
-    if task_name and task_name.casefold() == "movecube":
-        roles_text = json.dumps(object_roles, ensure_ascii=False).casefold()
-        for description in (
-            "purple circular disk",
-            "small compact block",
-            "long thin object",
-        ):
-            if description not in roles_text:
-                raise ValueError(f"MoveCube object_roles omit {description!r}")
-    if task_name and task_name.casefold() == "buttonunmaskswap":
-        expected_button_subgoals = {
-            "press_first_button": "press the first button",
-            "press_second_button": "press the second button",
-        }
-        actual_button_subgoals = {
-            item["subgoal_key"]: item["template"]
-            for item in subgoals
-            if item["action_name"] == "solve_button"
-        }
-        if actual_button_subgoals != expected_button_subgoals:
-            raise ValueError(
-                "ButtonUnmaskSwap must define fixed press_first_button and "
-                "press_second_button subgoals without ordinal arguments"
-            )
-    return json.loads(json.dumps(config, ensure_ascii=False))

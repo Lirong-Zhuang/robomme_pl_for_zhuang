@@ -12,7 +12,7 @@ import sys
 import time
 import traceback
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from dataclasses import is_dataclass
 from dataclasses import replace
@@ -57,8 +57,12 @@ from harness.init_planning import build_init_planning_messages
 from harness.init_planning import prepare_generated_task_config
 from harness.init_planning import validate_task_config
 from harness.prompts.init_prompt import DIRECT_INIT_PROMPT_VERSION
+from harness.scene_memory import SCENE_MEMORY_CONFIG_VERSION
+from harness.scene_memory import SCENE_MEMORY_RUNTIME_RULES
 from harness.task_memory import SubgoalResolver
 from harness.task_memory import TaskMemory
+from harness.verification_window import CAMERA_VIEWS
+from harness.verification_window import VerificationWindow
 from harness.vlm_client import AgenticVLMClient
 from harness.vlm_client import ImageInput
 from oracle_plus.action_runtime import OraclePlusPlannerRuntime
@@ -193,6 +197,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-episode-seconds", type=float, default=600.0)
     parser.add_argument("--history-size", type=int, default=3)
     parser.add_argument("--history-stride", type=int, default=16)
+    parser.add_argument(
+        "--overall-history-size", type=int,
+        help="override the follow-up overall window size, including the final observation (minimum 1)",
+    )
+    parser.add_argument(
+        "--wrist-history-size", type=int,
+        help="override the follow-up wrist window size, including the final observation (0 disables wrist)",
+    )
     parser.add_argument("--max-initial-observations", type=int, default=16)
     parser.add_argument("--planner-attempts", type=int, default=3)
     parser.add_argument("--save-dir", type=Path, default=Path("runs/evaluation/agentic"))
@@ -374,7 +386,9 @@ def _append_vlm_developer_call(
     """Write the intentionally minimal, human-readable per-request VLM log."""
 
     first_call_config = {}
-    if not calls and task_config is not None:
+    if not calls and task_config is not None and "scene_memory_policy" in task_config:
+        first_call_config = {"scene_memory_policy": task_config["scene_memory_policy"]}
+    elif not calls and task_config is not None:
         first_call_config = {
             "information_sources": task_config["planning"]["information_sources"],
             "keyframes": [
@@ -403,6 +417,14 @@ def _append_vlm_developer_call(
             ],
             "completed_subgoals": _jsonable(
                 planner_inputs.get("task_state", [])
+            ),
+            **(
+                {"scene_memory": _jsonable(planner_inputs["scene_memory"])}
+                if "scene_memory" in planner_inputs else {}
+            ),
+            **(
+                {"memory_update": _jsonable(attempt["output"]["memory_update"])}
+                if isinstance(attempt.get("output"), Mapping) and "memory_update" in attempt["output"] else {}
             ),
             "prediction": _prediction_log(
                 attempt.get("output", {})
@@ -604,15 +626,16 @@ def _prepare_observation(
     *,
     observation_id: str,
     pair: tuple[np.ndarray, np.ndarray],
-    include_wrist: bool,
+    views: tuple[str, ...],
     images_by_ref: dict[str, ImageInput],
 ) -> dict[str, Any]:
     result: dict[str, Any] = {"observation_id": observation_id}
-    views = ("overall", "wrist") if include_wrist else ("overall",)
     if directory is not None:
         directory.mkdir(parents=True, exist_ok=True)
-    for view, rgb in zip(views, pair):
-        image_ref = observation_id if view == "overall" else f"{observation_id}_wrist"
+    for view, rgb in zip(CAMERA_VIEWS, pair, strict=True):
+        if view not in views:
+            continue
+        image_ref = observation_id if view == "overall" or views == ("wrist",) else f"{observation_id}_wrist"
         if directory is None:
             images_by_ref[image_ref] = iio.imwrite("<bytes>", rgb, extension=".png")
         else:
@@ -628,23 +651,22 @@ def _prepare_observation_window(
     *,
     pairs: list[tuple[np.ndarray, np.ndarray]],
     prefix: str,
-    include_wrist: bool,
-    current_last: bool,
+    views_by_timepoint: Sequence[tuple[str, ...]],
     images_by_ref: dict[str, ImageInput],
 ) -> list[dict[str, Any]]:
     result = []
-    for index, pair in enumerate(pairs):
+    for index, (pair, views) in enumerate(zip(pairs, views_by_timepoint, strict=True)):
         observation_id = (
             "current_front"
-            if current_last and index == len(pairs) - 1
-            else f"{prefix}_{index}_front"
+            if index == len(pairs) - 1
+            else f"{prefix}_{index}_{'front' if 'overall' in views else 'wrist'}"
         )
         result.append(
             _prepare_observation(
                 directory,
                 observation_id=observation_id,
                 pair=pair,
-                include_wrist=include_wrist,
+                views=views,
                 images_by_ref=images_by_ref,
             )
         )
@@ -719,7 +741,25 @@ def _build_planner_messages(
     )
     first_plan = prompt_name == "first_planning"
     system_prompt += "\n\n" + render_subgoal_arguments(resolver, first_plan=first_plan)
-    if "keyframe_policy" in inputs:
+    uses_scene_memory = "scene_memory_policy" in inputs
+    if uses_scene_memory:
+        system_prompt += "\n\nTask ordering and stop condition\n" + _render_value(task_config["planning"])
+        if first_plan:
+            fields = "subgoal_sequence, next_subgoal_key, next_subgoal, arguments, grounding, and memory_update"
+            system_prompt += (
+                "\n\nReturn a JSON object with exactly " + fields + ". "
+                "Each subgoal_sequence entry has subgoal_key, subgoal, and arguments. "
+                "Repeat the first entry as the next subgoal. Plan only the knowable prefix."
+            )
+        else:
+            fields = "status, description, next_subgoal_key, next_subgoal, arguments, grounding, and memory_update"
+            system_prompt += (
+                "\n\nReturn a JSON object with exactly " + fields + ". "
+                "For incomplete, keep the current subgoal and its arguments. "
+                "For STOP, return STOP for both next-subgoal fields and empty arguments."
+            )
+        system_prompt += "\n\n" + SCENE_MEMORY_RUNTIME_RULES
+    elif "keyframe_policy" in inputs:
         system_prompt += (
             "\n\nUse the supplied text descriptions from all keyframe policies as long-term memory. "
             "Use the capture context and description to track evidence after a cue disappears. "
@@ -731,16 +771,17 @@ def _build_planner_messages(
             "Return JSON null if no candidate qualifies or capture_available is false. "
             "Use the separate top-level description only for follow-up verification."
         )
-    if first_plan:
+    if first_plan and not uses_scene_memory:
         video_config = task_config.get("planning", {}).get("video_subgoal_list")
         if isinstance(video_config, Mapping) and video_config.get("description_instruction"):
             system_prompt += (
                 "\n\nEvidence to retain in the ordered video-derived list\n"
                 + video_config["description_instruction"]
             )
-    else:
+    elif not first_plan:
         system_prompt += "\n\n" + render_followup_output(
             task_config["subgoals"], contracts.contract, uses_keyframes=bool(task_config.get("keyframes")),
+            uses_scene_memory=uses_scene_memory,
         )
     return (
         [
@@ -865,7 +906,7 @@ def _grasp_repair(
             key: inputs[key]
             for key in (
                 "task_goal", "current_observations", "subgoal_start_observations", "recent_observations",
-                "current_observation", "saved_keyframe", "retained_keyframes", "video_subgoal_list",
+                "current_observation", "scene_memory", "saved_keyframe", "retained_keyframes", "video_subgoal_list",
             )
             if key in inputs
         }
@@ -1051,6 +1092,15 @@ def _write_information_source_artifacts(
     if not state:
         return
     directory.mkdir(parents=True, exist_ok=True)
+    if memory.uses_scene_memory:
+        _write_json(
+            directory / "scene_memory.json",
+            {
+                "policy": memory.scene_memory_policy,
+                "entries": state["persistent_facts"]["scene_memory"],
+            },
+        )
+        return
     if memory.uses_video_subgoal_list:
         sequence = [
             {
@@ -1093,6 +1143,8 @@ def _generate_task_config(
 
     def validate(value: dict[str, Any], _attempt: int) -> None:
         nonlocal config
+        if value.get("schema_version") != SCENE_MEMORY_CONFIG_VERSION:
+            raise ValueError(f"init planning must return {SCENE_MEMORY_CONFIG_VERSION}")
         config = prepare_generated_task_config(value, catalog, task_name=task)
 
     attempt_trace: dict[str, Any] = {
@@ -1339,9 +1391,15 @@ def run_episode(
             include_front_camera_extrinsic=True,
             include_front_camera_intrinsic=True,
         )
-        verification_k = int(task_config["verification"]["k"])
-        verification_stride = int(task_config["verification"]["interval"])
-        retained = verification_k * verification_stride + 1
+        verification = task_config["verification"]
+        window = VerificationWindow.from_task_config(
+            verification,
+            overall_override=args.overall_history_size,
+            wrist_override=args.wrist_history_size,
+        )
+        verification_parameters = window.prompt_parameters(verification)
+        record["verification_window"] = verification_parameters
+        retained = window.capacity * window.interval + 1
         runtime = OraclePlusPlannerRuntime(
             env,
             task,
@@ -1410,20 +1468,18 @@ def run_episode(
             task_config,
             set(registry),
         )
-        views = set(task_config["verification"].get("views", ["overall"]))
-        include_wrist = "wrist" in views
+        initial_views = CAMERA_VIEWS if "wrist" in verification.get("views", ["overall"]) else CAMERA_VIEWS[:1]
 
         initial_pairs = _sample_pairs(
             _observation_pairs(obs), args.max_initial_observations
         )
-        call_dir = None if memory.uses_keyframes else episode_dir / "call_0"
+        call_dir = None if memory.uses_keyframes or memory.uses_scene_memory else episode_dir / "call_0"
         initial_images_by_ref: dict[str, ImageInput] = {}
         initial_observations = _prepare_observation_window(
             call_dir,
             pairs=initial_pairs,
             prefix="initial",
-            include_wrist=include_wrist,
-            current_last=True,
+            views_by_timepoint=[initial_views] * len(initial_pairs),
             images_by_ref=initial_images_by_ref,
         )
         policy_index = _active_keyframe_policy(memory)
@@ -1448,11 +1504,12 @@ def run_episode(
                 f"but the runtime produced {image_shape}"
             )
 
-        initial_ids = {item["observation_id"] for item in initial_observations}
+        initial_ids = [item["observation_id"] for item in initial_observations]
 
         def commit_first(output: dict[str, Any], _attempt: int) -> None:
             _canonicalize_planner_subgoals(memory, output, first_plan=True)
-            _validate_keyframe_candidate(output, first_inputs.get("keyframe_policy", {}), initial_ids)
+            if memory.uses_keyframes:
+                _validate_keyframe_candidate(output, first_inputs["keyframe_policy"], set(initial_ids))
             _validate_next_grounding(
                 memory,
                 contracts,
@@ -1461,7 +1518,7 @@ def run_episode(
                 args.vlm_point_coordinate_space,
                 repair=repair_first_grasp,
             )
-            memory.commit_first_plan(task_goal=task_goal, planner_output=output)
+            memory.commit_first_plan(task_goal=task_goal, planner_output=output, observation_ids=initial_ids)
 
         first_call_frame = int(
             getattr(runtime.env.unwrapped, "elapsed_steps", 0)
@@ -1495,7 +1552,7 @@ def run_episode(
         if selection is not None:
             memory.save_keyframe_selection(
                 keyframe_save=selection,
-                observation_ids=initial_ids,
+                observation_ids=set(initial_ids),
                 policy_index=policy_index,
                 capture_context=_keyframe_capture_context(selection["observation_id"], planning_call=0),
             )
@@ -1612,7 +1669,7 @@ def run_episode(
                 overlay_paths=grounding_artifacts["overlays"],
             )
             recent_pairs: deque[tuple[np.ndarray, np.ndarray]] = deque(
-                maxlen=verification_k
+                maxlen=window.capacity
             )
             native_step = 0
 
@@ -1626,7 +1683,7 @@ def run_episode(
                     subgoal=execution["subgoal"],
                     point_yx=point_yx,
                 )
-                if native_step % verification_stride == 0:
+                if native_step % window.interval == 0:
                     recent_pairs.append(_observation_pairs(step[0])[-1])
 
             action_result = executor.execute(
@@ -1638,7 +1695,10 @@ def run_episode(
             if native_execution is None:
                 raise RuntimeError("ActionExecutor did not retain native execution")
             final_pair = _observation_pairs(native_execution.obs_batch)[-1]
-            recent_pairs.append(final_pair)
+            if recent_pairs and native_step % window.interval == 0:
+                recent_pairs[-1] = final_pair
+            else:
+                recent_pairs.append(final_pair)
             memory.record_action_finished(
                 runtime_status=action_result.status,
                 artifact_refs=artifact_refs,
@@ -1679,21 +1739,23 @@ def run_episode(
                 current_pair = final_pair
                 break
 
-            call_dir = None if memory.uses_keyframes else episode_dir / f"call_{decision_index}"
+            call_dir = (
+                None if memory.uses_keyframes or memory.uses_scene_memory
+                else episode_dir / f"call_{decision_index}"
+            )
             followup_images_by_ref: dict[str, ImageInput] = {}
             start_observation = _prepare_observation(
                 call_dir,
                 observation_id="subgoal_start_front",
                 pair=current_pair,
-                include_wrist=include_wrist,
+                views=window.enabled_views,
                 images_by_ref=followup_images_by_ref,
             )
             observation_window = _prepare_observation_window(
                 call_dir,
                 pairs=list(recent_pairs),
                 prefix="recent",
-                include_wrist=include_wrist,
-                current_last=True,
+                views_by_timepoint=window.views_by_timepoint(len(recent_pairs)),
                 images_by_ref=followup_images_by_ref,
             )
             sliding_observations = observation_window[:-1]
@@ -1706,7 +1768,7 @@ def run_episode(
                 )
             policy_index = _active_keyframe_policy(memory)
             follow_inputs = memory.build_followup_inputs(
-                verification_parameters=task_config["verification"],
+                verification_parameters=verification_parameters,
                 subgoal_start_observations=[start_observation],
                 recent_observations=sliding_observations,
                 current_observation=current_observation,
@@ -1722,15 +1784,14 @@ def run_episode(
                 resolver=memory.resolver,
             )
 
-            followup_ids = {
+            followup_ids = [
                 item["observation_id"] for item in [start_observation, *observation_window]
-            }
+            ]
 
             def commit_followup(output: dict[str, Any], _attempt: int) -> None:
                 _canonicalize_planner_subgoals(memory, output, first_plan=False)
-                _validate_keyframe_candidate(
-                    output, follow_inputs.get("keyframe_policy", {}), followup_ids,
-                )
+                if memory.uses_keyframes:
+                    _validate_keyframe_candidate(output, follow_inputs["keyframe_policy"], set(followup_ids))
                 if (
                     execution["action_name"] in NON_REPEATABLE_RELEASE_ACTIONS
                     and output.get("status") == "incomplete"
@@ -1750,7 +1811,9 @@ def run_episode(
                     args.vlm_point_coordinate_space,
                     repair=repair_followup_grasp,
                 )
-                memory.commit_followup(output)
+                memory.commit_followup(
+                    output, observation_ids=followup_ids, planning_call=decision_index,
+                )
 
             followup_call_frame = int(
                 getattr(runtime.env.unwrapped, "elapsed_steps", 0)
@@ -1783,7 +1846,7 @@ def run_episode(
             if selection is not None:
                 memory.save_keyframe_selection(
                     keyframe_save=selection,
-                    observation_ids=followup_ids,
+                    observation_ids=set(followup_ids),
                     policy_index=policy_index,
                     capture_context=_keyframe_capture_context(
                         selection["observation_id"],
@@ -1924,6 +1987,10 @@ def main() -> None:
             raise ValueError(f"{name} must be positive")
     if not tasks:
         raise ValueError("--tasks must contain at least one task")
+    if args.overall_history_size is not None and args.overall_history_size < 1:
+        raise ValueError("--overall-history-size must be at least 1")
+    if args.wrist_history_size is not None and args.wrist_history_size < 0:
+        raise ValueError("--wrist-history-size must be non-negative")
     if len(tasks) != len(set(tasks)):
         raise ValueError("--tasks must not contain duplicate task names")
     if args.depth_scale <= 0:
@@ -1959,6 +2026,8 @@ def main() -> None:
         "max_episode_seconds": args.max_episode_seconds,
         "history_size": args.history_size,
         "history_stride": args.history_stride,
+        "overall_history_size": args.overall_history_size,
+        "wrist_history_size": args.wrist_history_size,
         "depth_scale": args.depth_scale,
         "grounding_camera_resolution": args.grounding_camera_resolution,
         "init_prompt_version": DIRECT_INIT_PROMPT_VERSION,
@@ -1979,6 +2048,10 @@ def main() -> None:
         for key in ("vlm_point_coordinate_space", "max_episode_seconds"):
             if key not in existing_config:
                 existing_config[key] = requested_config[key]
+                config_was_migrated = True
+        for key in ("overall_history_size", "wrist_history_size"):
+            if key not in existing_config:
+                existing_config[key] = None
                 config_was_migrated = True
         if existing_config != requested_config:
             raise RuntimeError(

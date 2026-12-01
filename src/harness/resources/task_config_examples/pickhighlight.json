@@ -1,0 +1,89 @@
+{
+  "schema_version": "task_config.v2",
+  "planning": {
+    "ordering_rules": [
+      "Press the button once before attempting any pickup. Verify the visible press cycle from the downward press and the gripper's withdrawal.",
+      "Describe the first clear highlight frame in the same call that sees it, even when it is an earlier process frame and the final image no longer shows the highlights.",
+      "Use the saved highlighted-cube identities to generate or regenerate the remaining pickup sequence.",
+      "When several highlighted cubes remain, put down the held cube before picking the next one."
+    ],
+    "stop_condition": "Every cube recorded as highlighted has been picked at least once; the final highlighted cube does not need to be put down."
+  },
+  "verification": {
+    "k": 3,
+    "views": [
+      "overall",
+      "wrist"
+    ],
+    "interval": 16,
+    "interval_unit": "frame",
+    "selection_reason": "Three paired observations are sufficient for button, pickup, and put-down verification, while the transient highlight evidence is preserved separately as a text description."
+  },
+  "subgoals": [
+    {
+      "subgoal_key": "press_button",
+      "template": "press the button",
+      "example": "press the button",
+      "action_name": "solve_button",
+      "acceptance": {
+        "completed": "The button completes a visible press cycle and the gripper withdraws.",
+        "incomplete": "The press is still in progress or completion of the press cycle is not yet visible.",
+        "failed": "The gripper visibly misses the button or withdraws without depressing it."
+      }
+    },
+    {
+      "subgoal_key": "pickup_highlighted_cube",
+      "template": "pick up the {ordinal} highlighted cube described as {identity}",
+      "example": "pick up the first highlighted cube described as the red cube at the back left",
+      "action_name": "solve_pickup",
+      "acceptance": {
+        "completed": "The intended cube from the saved highlight description is visibly held and lifted from the table.",
+        "incomplete": "The intended cube is not yet securely held and lifted, or the available views are insufficient to confirm it.",
+        "failed": "A cube not present in the saved highlighted set is grasped, or the intended cube is visibly dropped or irrecoverably displaced."
+      }
+    },
+    {
+      "subgoal_key": "putdown_cube",
+      "template": "place the held cube onto the table",
+      "example": "place the held cube onto the table",
+      "action_name": "solve_putdown",
+      "acceptance": {
+        "completed": "The held cube is released onto a stable table area and the gripper moves away empty.",
+        "incomplete": "The cube remains held or stable release onto the table is not yet visible.",
+        "failed": "The cube is released off the table, onto another object, or into a position that prevents the remaining pickups."
+      }
+    }
+  ],
+  "object_roles": [
+    {
+      "role": "button",
+      "identity": "The table button used for the required first action."
+    },
+    {
+      "role": "highlighted target cube",
+      "identity": "A colored cube marked by a white disk beneath it during the early episode window."
+    }
+  ],
+  "task_notes": [
+    "Before any horizontal or lateral motion with a grasped cube, first lift it to a visibly safe clearance above the table and confirm the lift to avoid collisions.",
+    "The white disks mark pickup targets during a short episode-timed window. Use the scene memory description to resolve target identities. Verify the press cycle from the button and gripper motion.",
+    "Track completed highlighted-cube pickups from the ordered completed-subgoal history and never replace the saved target set using later unhighlighted observations."
+  ],
+  "vlm_prompts": {
+    "first_planning": {
+      "system_prompt": "Plan the first executable step and the currently knowable sequence. Before the highlight targets are known, plan only the knowable press-button prefix. If an initial view reveals disks, describe their marked cubes in memory_update using the task's memory rule. Do not invent targets from unmarked cubes.\n\nTrusted subgoals\npress_button: press the button -> solve_button\npickup_highlighted_cube: pick up the {ordinal} highlighted cube described as {identity} -> solve_pickup\nputdown_cube: place the held cube onto the table -> solve_putdown\n\nVisible object roles\nbutton: The table button used for the required first action.\nhighlighted target cube: A colored cube marked by a white disk beneath it during the early episode window.\n\nBefore any horizontal or lateral motion with a grasped cube, first lift it to a visibly safe clearance above the table and confirm the lift to avoid collisions.\nThe white disks mark pickup targets during a short episode-timed window. Use the scene memory description to resolve target identities. Verify the press cycle from the button and gripper motion.\nTrack completed highlighted-cube pickups from the ordered completed-subgoal history and never replace the saved target set using later unhighlighted observations.\n\nVLM grounding\nGround only the selected next action on current_front when its trusted action asks for a point."
+    },
+    "followup_planning": {
+      "system_prompt": "Verify the active step, then decide what should be active next. Verify a button press from a visible downward press and withdrawal across wrist process and final views. The button being back at rest does not erase the observed press. If an earlier process view reveals white disks, use its memory evidence even when the press is incomplete or when the disks vanish. Plan pickups only for the marked targets in the prior or new summary; compare their positions and attributes to current_front and re-localize the next grasp. Put a held cube down before going to another target; stop after the final pickup.\n\nThe task_state input contains only an ordered JSON list of previously completed subgoal texts; it never contains grounding coordinates or execution details.\n\nTrusted subgoals\npress_button: press the button -> solve_button\npickup_highlighted_cube: pick up the {ordinal} highlighted cube described as {identity} -> solve_pickup\nputdown_cube: place the held cube onto the table -> solve_putdown\n\nVisible object roles\nbutton: The table button used for the required first action.\nhighlighted target cube: A colored cube marked by a white disk beneath it during the early episode window.\n\nBefore any horizontal or lateral motion with a grasped cube, first lift it to a visibly safe clearance above the table and confirm the lift to avoid collisions.\nThe white disks mark pickup targets during a short episode-timed window. Use the scene memory description to resolve target identities. Verify the press cycle from the button and gripper motion.\nTrack completed highlighted-cube pickups from the ordered completed-subgoal history and never replace the saved target set using later unhighlighted observations.\n\nVLM grounding\nGround only the selected next action on current_front when its trusted action asks for a point."
+    }
+  },
+  "scene_memory_policy": {
+    "rules": [
+      {
+        "when_to_save": "The earliest supplied overall observation where the transient white disks visibly identify their target cubes, including an earlier process frame if the disks are gone in current_front.",
+        "summary_instruction": "For each visible disk, identify the marked cube by color and table-relative position. Record the visible cube center as [x,y] in normalized_1000 coordinates from the top-left origin of the cited overall observation. Mark uncertain centers or identities unknown.",
+        "later_use": "Recognize the marked cubes after the disks disappear and choose the next uncompleted target; use current_front for fresh grasp localization."
+      }
+    ]
+  }
+}

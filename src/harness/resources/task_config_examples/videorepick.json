@@ -1,0 +1,94 @@
+{
+  "schema_version": "task_config.v2",
+  "planning": {
+    "ordering_rules": [
+      "In first planning, follow the cube picked in the demonstration through release and all swaps before choosing the target in the execution scene.",
+      "Describe the settled arrangement after the final swap, or after the demonstrated release if no swap occurred.",
+      "Use the demonstration to encode the tracked target's relationship to the objects in that frame. Use the saved description and live observations to match that target during execution.",
+      "Execute one pickup and one put-down per requested cycle, with the same ordinal on both steps. Press the stop button only after the final put-down."
+    ],
+    "stop_condition": "The requested number of complete pickup-and-put-down cycles has been verified for the demonstrated cube, and the stop button has then been visibly pressed."
+  },
+  "verification": {
+    "k": 3,
+    "views": [
+      "overall",
+      "wrist"
+    ],
+    "interval": 16,
+    "interval_unit": "frame",
+    "selection_reason": "Paired overall and wrist observations show target continuity, lift, release, and button actuation. The post-swap arrangement is retained separately."
+  },
+  "subgoals": [
+    {
+      "subgoal_key": "pickup_tracked_cube",
+      "template": "pick up {identity} for the {ordinal} time",
+      "example": "pick up the leftmost cube identified by the scene memory description for the first time",
+      "action_name": "solve_pickup",
+      "acceptance": {
+        "completed": "The cube identified as {identity} is visibly held and lifted clear of the table, with positive evidence that the lifted cube is the tracked instance.",
+        "incomplete": "The cube is not yet securely lifted or the available views do not establish its identity and lift.",
+        "failed": "A different cube is visibly grasped instead, or the tracked cube is dropped or irrecoverably displaced."
+      }
+    },
+    {
+      "subgoal_key": "putdown_tracked_cube",
+      "template": "put the held cube down to finish the {ordinal} cycle",
+      "example": "put the held cube down to finish the first cycle",
+      "action_name": "solve_putdown",
+      "acceptance": {
+        "completed": "The tracked cube held from the pickup in this cycle is visibly released on the table and the gripper has moved away empty.",
+        "incomplete": "The cube remains held or stable release onto the table is not yet visible.",
+        "failed": "The cube is visibly released off the table, lost, or displaced into an unrecoverable position."
+      }
+    },
+    {
+      "subgoal_key": "press_stop_button",
+      "template": "press the button to finish",
+      "example": "press the button to finish",
+      "action_name": "solve_button",
+      "acceptance": {
+        "completed": "The stop button visibly actuates after all requested pickup-and-put-down cycles have completed.",
+        "incomplete": "The button press is underway or actuation is not visible.",
+        "failed": "The gripper visibly misses the button or the button is pressed before all requested cycles have completed."
+      }
+    }
+  ],
+  "object_roles": [
+    {
+      "role": "tracked cube",
+      "identity": "The individual cube visibly lifted in the demonstration, followed through any subsequent swaps among the same-colored candidates."
+    },
+    {
+      "role": "stop button",
+      "identity": "The table button used to end execution after the requested cycles."
+    }
+  ],
+  "task_notes": [
+    "A candidate's shared color or its position before a swap is insufficient to identify the tracked instance.",
+    "The saved reference depicts the settled arrangement before execution. If an execution put-down moves the tracked cube, follow the cube from the gripper to its new position in the observed release. Use that continuity with the reference on the next pickup.",
+    "Use positive evidence of the tracked instance, its lift, and its release to count a cycle. Select the stop button only after the final release."
+  ],
+  "vlm_prompts": {
+    "first_planning": {
+      "system_prompt": "Plan the first executable step and the currently knowable sequence. Follow the demonstrated target through pickup, release and swaps. Remember the final correspondence and use the goal's count to plan matched pickup and put-down cycles, followed by the stop button. If correspondence is unclear, do not invent an identity.\n\nTrusted subgoals\npickup_tracked_cube: pick up {identity} for the {ordinal} time -> solve_pickup\nputdown_tracked_cube: put the held cube down to finish the {ordinal} cycle -> solve_putdown\npress_stop_button: press the button to finish -> solve_button\n\nVisible object roles\ntracked cube: The individual cube visibly lifted in the demonstration, followed through any subsequent swaps among the same-colored candidates.\nstop button: The table button used to end execution after the requested cycles.\n\nA candidate's shared color or its position before a swap is insufficient to identify the tracked instance.\nThe saved reference depicts the settled arrangement before execution. If an execution put-down moves the tracked cube, follow the cube from the gripper to its new position in the observed release. Use that continuity with the reference on the next pickup.\nUse positive evidence of the tracked instance, its lift, and its release to count a cycle. Select the stop button only after the final release.\n\nVLM grounding\nGround only the selected next action on current_front when its trusted action asks for a point."
+    },
+    "followup_planning": {
+      "system_prompt": "Verify the active step, then decide what should be active next. Use the remembered correspondence and the visible release trajectory to follow the same cube to its landing position. Count a cycle only when both lift and release of that cube have been verified. Re-localize the next grasp on current_front and press the stop button after the final put-down.\n\nThe task_state input contains only an ordered JSON list of previously completed subgoal texts; it never contains grounding coordinates or execution details.\n\nTrusted subgoals\npickup_tracked_cube: pick up {identity} for the {ordinal} time -> solve_pickup\nputdown_tracked_cube: put the held cube down to finish the {ordinal} cycle -> solve_putdown\npress_stop_button: press the button to finish -> solve_button\n\nVisible object roles\ntracked cube: The individual cube visibly lifted in the demonstration, followed through any subsequent swaps among the same-colored candidates.\nstop button: The table button used to end execution after the requested cycles.\n\nA candidate's shared color or its position before a swap is insufficient to identify the tracked instance.\nThe saved reference depicts the settled arrangement before execution. If an execution put-down moves the tracked cube, follow the cube from the gripper to its new position in the observed release. Use that continuity with the reference on the next pickup.\nUse positive evidence of the tracked instance, its lift, and its release to count a cycle. Select the stop button only after the final release.\n\nVLM grounding\nGround only the selected next action on current_front when its trusted action asks for a point."
+    }
+  },
+  "scene_memory_policy": {
+    "rules": [
+      {
+        "when_to_save": "During first planning when the demonstrated pickup target can be tracked through release and swaps into a visible settled arrangement.",
+        "summary_instruction": "Describe which cube is picked, the observable release and ordered swaps, and the tracked cube's final position relative to neighboring objects and landmarks. Use the earliest relevant process views and a settled overall view. Mark unobservable correspondence as unknown.",
+        "later_use": "Select the same physical cube for the requested pickup-and-put-down cycles, even if the candidates look alike."
+      },
+      {
+        "when_to_save": "During execution, an observed release relocates the tracked cube in a way that later live views cannot disambiguate by themselves.",
+        "summary_instruction": "Describe the same cube's observed landing position relative to stable landmarks after release and how it relates to its last known position.",
+        "later_use": "Reacquire the demonstrated cube for the next pickup."
+      }
+    ]
+  }
+}

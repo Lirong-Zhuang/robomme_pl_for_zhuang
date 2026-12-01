@@ -1,6 +1,9 @@
 # Task-config examples organized by information source
 
-The active `task_config.v1` examples are named by how evidence is acquired and
+This page documents legacy `task_config.v1` examples. New Agentic runs use the
+[shared scene-memory examples](scene_memory.md) and `task_config.v2`.
+
+The legacy `task_config.v1` examples are named by how evidence is acquired and
 retained, rather than by task name:
 
 - `task_goal_only.json`

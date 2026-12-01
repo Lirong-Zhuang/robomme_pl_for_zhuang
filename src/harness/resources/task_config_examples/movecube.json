@@ -1,0 +1,114 @@
+{
+  "schema_version": "task_config.v2",
+  "planning": {
+    "ordering_rules": [
+      "During the first in-task-planning call, inspect the chronological demonstration video and select exactly one demonstrated strategy.",
+      "Preserve the observed strategy and step order in scene memory and the concrete plan.",
+      "Use only the subgoals belonging to the selected strategy and never mix strategies during execution."
+    ],
+    "stop_condition": "The cube reaches the target using the same manipulation strategy observed in the demonstration video."
+  },
+  "verification": {
+    "k": 3,
+    "views": [
+      "overall",
+      "wrist"
+    ],
+    "interval": 16,
+    "interval_unit": "frame",
+    "selection_reason": "Three paired observations provide temporal evidence for grasp, lift, push, hook, and placement completion without reclassifying the locked video-derived strategy."
+  },
+  "subgoals": [
+    {
+      "subgoal_key": "pickup_peg",
+      "template": "pick up the peg",
+      "example": "pick up the peg",
+      "action_name": "grasp_and_lift_peg",
+      "acceptance": {
+        "completed": "The",
+        "incomplete": "The peg is not yet securely held and lifted, or the available views are insufficient to confirm it.",
+        "failed": "The wrong object is grasped, the peg is visibly dropped, or the peg becomes unrecoverably displaced."
+      }
+    },
+    {
+      "subgoal_key": "move_cube_with_peg",
+      "template": "hook the cube to the target with the peg",
+      "example": "hook the cube to the target with the peg",
+      "action_name": "solve_push_to_target_with_peg",
+      "acceptance": {
+        "completed": "The held long thin peg has moved the small compact cube onto the purple target disk and the cube remains on that disk.",
+        "incomplete": "The cube has not yet reached the target or contact-driven motion is still ongoing.",
+        "failed": "The peg is lost, the cube is pushed irrecoverably away, or the robot switches to a different manipulation strategy."
+      }
+    },
+    {
+      "subgoal_key": "push_cube_to_target",
+      "template": "close the gripper and push the cube to the target",
+      "example": "close the gripper and push the cube to the target",
+      "action_name": "solve_push_to_target",
+      "acceptance": {
+        "completed": "The empty closed gripper has pushed the small compact cube onto the purple target disk while the cube remained supported by the table.",
+        "incomplete": "The cube is still being pushed or has not yet reached the target.",
+        "failed": "The cube or peg is picked up, the cube is pushed irrecoverably away, or another demonstrated strategy is used."
+      }
+    },
+    {
+      "subgoal_key": "pickup_cube",
+      "template": "pick up the cube",
+      "example": "pick up the cube",
+      "action_name": "solve_pickup",
+      "acceptance": {
+        "completed": "The",
+        "incomplete": "The cube remains table-supported or the available views do not clearly establish a lift.",
+        "failed": "The peg is grasped instead, the cube is dropped, or the cube becomes unrecoverably displaced."
+      }
+    },
+    {
+      "subgoal_key": "place_cube_on_target",
+      "template": "place the cube onto the target",
+      "example": "place the cube onto the target",
+      "action_name": "solve_putonto_target",
+      "acceptance": {
+        "completed": "The small compact cube is released onto the purple target disk and is no longer held by the gripper.",
+        "incomplete": "The cube remains held or its stable placement on the target is not yet visible.",
+        "failed": "The cube is released away from the target or visibly leaves the target after release."
+      }
+    }
+  ],
+  "object_roles": [
+    {
+      "role": "target",
+      "identity": "The purple circular disk."
+    },
+    {
+      "role": "cube",
+      "identity": "The small compact block."
+    },
+    {
+      "role": "peg or tool",
+      "identity": "The long thin object."
+    }
+  ],
+  "task_notes": [
+    "Before any horizontal or lateral motion with a grasped cube or peg, first lift it to a visibly safe clearance above the table and confirm the lift to avoid collisions.",
+    "The first in-task-planning call must generate the concrete subgoal sequence from the demonstration video, not from the task name alone.",
+    "After the strategy and sequence are recorded in scene memory, later planning calls may verify progress but must not substitute a different strategy."
+  ],
+  "vlm_prompts": {
+    "first_planning": {
+      "system_prompt": "Plan the first executable step and the currently knowable sequence. Inspect initial observations in order. Determine which demonstrated method is supported: grasp a peg then hook the cube, push the cube with the closed gripper, or pick and place the cube. Describe the method and order in memory_update. Build only the corresponding subgoal sequence. The last initial observation is the live execution-start view; use it for the first grasp.\n\nTrusted subgoals\npickup_peg: pick up the peg -> grasp_and_lift_peg\nmove_cube_with_peg: hook the cube to the target with the peg -> solve_push_to_target_with_peg\npush_cube_to_target: close the gripper and push the cube to the target -> solve_push_to_target\npickup_cube: pick up the cube -> solve_pickup\nplace_cube_on_target: place the cube onto the target -> solve_putonto_target\n\nVisible object roles\ntarget: The purple circular disk.\ncube: The small compact block.\npeg or tool: The long thin object.\n\nBefore any horizontal or lateral motion with a grasped cube or peg, first lift it to a visibly safe clearance above the table and confirm the lift to avoid collisions.\nThe first in-task-planning call must generate the concrete subgoal sequence from the demonstration video, not from the task name alone.\nAfter the strategy and sequence are recorded in scene memory, later planning calls may verify progress but must not substitute a different strategy.\n\nVLM grounding\nGround only the selected next action on current_front when its trusted action asks for a point."
+    },
+    "followup_planning": {
+      "system_prompt": "Verify the active step, then decide what should be active next. Use the demonstration summary and the current ordered plan to keep the selected method and target. Verify both visible process and outcome; a cube reaching the goal by a different method does not verify the demonstrated strategy. Continue only the ordered steps for that method. Re-localize a grasp on current_front if the object moved; stop after the demonstrated transfer succeeds.\n\nThe task_state input contains only an ordered JSON list of previously completed subgoal texts; it never contains grounding coordinates or execution details.\n\nTrusted subgoals\npickup_peg: pick up the peg -> grasp_and_lift_peg\nmove_cube_with_peg: hook the cube to the target with the peg -> solve_push_to_target_with_peg\npush_cube_to_target: close the gripper and push the cube to the target -> solve_push_to_target\npickup_cube: pick up the cube -> solve_pickup\nplace_cube_on_target: place the cube onto the target -> solve_putonto_target\n\nVisible object roles\ntarget: The purple circular disk.\ncube: The small compact block.\npeg or tool: The long thin object.\n\nBefore any horizontal or lateral motion with a grasped cube or peg, first lift it to a visibly safe clearance above the table and confirm the lift to avoid collisions.\nThe first in-task-planning call must generate the concrete subgoal sequence from the demonstration video, not from the task name alone.\nAfter the strategy and sequence are recorded in scene memory, later planning calls may verify progress but must not substitute a different strategy.\n\nVLM grounding\nGround only the selected next action on current_front when its trusted action asks for a point."
+    }
+  },
+  "scene_memory_policy": {
+    "rules": [
+      {
+        "when_to_save": "During first planning when the initial demonstration visibly establishes the manipulation strategy and its relevant target roles.",
+        "summary_instruction": "Describe whether the demonstrated method is peg hook, closed-gripper push, or pick-and-place. State the observable steps in order, the manipulated target, useful tool and landmark relations, and the final outcome if visible. Cite the process observations that demonstrate the strategy. For a later grasp, include any useful distinguishing appearance and historical execution-start overall center in normalized_1000 coordinates if visible.",
+        "later_use": "Preserve the demonstrated method, step order and target identity during all later planning."
+      }
+    ]
+  }
+}

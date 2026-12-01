@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from harness.scene_memory import SCENE_MEMORY_CONFIG_VERSION
 from harness.task_memory import SubgoalResolver
 from harness.task_memory import TaskMemory
 
@@ -100,6 +101,101 @@ def _first_plan_output() -> dict:
 
 def _memory(tmp_path: Path) -> TaskMemory:
     return TaskMemory(tmp_path / "episode", _task_config(), ALLOWED_ACTIONS)
+
+
+def _scene_memory(tmp_path: Path) -> TaskMemory:
+    config = dict(_task_config(), schema_version=SCENE_MEMORY_CONFIG_VERSION, scene_memory_policy={"rules": []})
+    return TaskMemory(tmp_path / "episode", config, ALLOWED_ACTIONS)
+
+
+def test_scene_memory_cites_ordered_observations_and_reappears_as_text(tmp_path: Path) -> None:
+    memory = _scene_memory(tmp_path)
+    first = memory.build_first_planning_inputs(task_goal="Track the marked red cube.", current_observations=[])
+    assert first["scene_memory"] == []
+    assert first["scene_memory_policy"] == {"rules": []}
+    summary = "Red cube at back left, center [245,380] in demo_0 overall, normalized_1000 from top left."
+    memory.commit_first_plan(
+        task_goal="Track the marked red cube.",
+        planner_output={
+            **_first_plan_output(),
+            "memory_update": {"observation_ids": ["current_front", "demo_0"], "summary": summary},
+        },
+        observation_ids=["demo_0", "current_front"],
+    )
+    followup = memory.build_followup_inputs(
+        verification_parameters={}, subgoal_start_observations=[], recent_observations=[],
+        current_observation={"observation_id": "current_front"},
+    )
+    assert followup["scene_memory"] == [{
+        "observation_ids": ["demo_0", "current_front"],
+        "summary": summary,
+        "planning_call": 0,
+        "observed_subgoal_key": None,
+    }]
+    assert followup["task_state"] == []
+    assert "saved_keyframe" not in followup
+    assert "video_subgoal_list" not in followup
+    event = memory.query_events(event_type="plan_created")[0]
+    assert event["memory_update"] == followup["scene_memory"][0]
+    assert "keyframe_save" not in event
+
+
+def test_scene_memory_is_saved_even_for_an_incomplete_subgoal(tmp_path: Path) -> None:
+    memory = _scene_memory(tmp_path)
+    memory.commit_first_plan(
+        task_goal="Pick up the marked red cube.",
+        planner_output={**_first_plan_output(), "memory_update": None},
+    )
+    next_step = {
+        "status": "incomplete",
+        "description": "The lift is still in progress.",
+        "next_subgoal_key": "pickup_cube",
+        "next_subgoal": "pick up the first red cube",
+        "arguments": {"ordinal": "first", "color": "red"},
+        "grounding": _point_grounding("object"),
+    }
+    entry = {
+        "observation_ids": ["recent_0_front"],
+        "summary": "The white disk marked the red cube before the hand blocked the view.",
+    }
+    memory.commit_followup(
+        {**next_step, "memory_update": entry},
+        observation_ids=["recent_0_front", "current_front"], planning_call=1,
+    )
+    state = memory.commit_followup({**next_step, "memory_update": None}, planning_call=2)
+    assert state["progress"]["completed_subgoal_ids"] == []
+    assert state["last_verification"]["description"] == "The lift is still in progress."
+    assert state["persistent_facts"]["scene_memory"] == [
+        {**entry, "planning_call": 1, "observed_subgoal_key": "pickup_cube"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"observation_ids": ["old_front"], "summary": "A cube."},
+        {"observation_ids": ["current_front", "current_front"], "summary": "A cube."},
+        {"observation_ids": ["current_front"], "summary": "<image>"},
+        {"observation_ids": ["current_front"], "summary": "data:image/png;base64,abc"},
+        {"observation_ids": ["current_front"], "summary": "A cube.", "image_path": "old.png"},
+    ],
+)
+def test_invalid_scene_memory_update_does_not_commit_a_plan(tmp_path: Path, update: dict) -> None:
+    memory = _scene_memory(tmp_path)
+    with pytest.raises(ValueError, match="memory_update"):
+        memory.commit_first_plan(
+            task_goal="Pick the red cube.",
+            planner_output={**_first_plan_output(), "memory_update": update},
+            observation_ids=["current_front"],
+        )
+    assert memory.load_state() == {}
+    assert memory.query_events() == []
+
+
+def test_new_planner_response_requires_explicit_memory_update(tmp_path: Path) -> None:
+    memory = _scene_memory(tmp_path)
+    with pytest.raises(ValueError, match="explicitly include memory_update"):
+        memory.canonicalize_planner_output(_first_plan_output(), first_plan=True)
 
 
 def _keyframe_memory(tmp_path: Path) -> TaskMemory:
