@@ -96,7 +96,12 @@ case "$VLM_MODEL" in
 esac
 
 VLM_MAX_TOKENS=8192
+VLM_INIT_RETRY_MAX_TOKENS="${VLM_INIT_RETRY_MAX_TOKENS:-16384}"
 VLM_MAX_MODEL_LEN=32768
+if [[ ! "$VLM_INIT_RETRY_MAX_TOKENS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: VLM_INIT_RETRY_MAX_TOKENS must be a positive integer." >&2
+    exit 1
+fi
 # Target vLLM GPU memory in GiB (1 GiB = 1024 MiB). The launcher converts
 # this value to vLLM's --gpu-memory-utilization after querying the selected GPU.
 VLM_GPU_MEMORY_GB="${VLM_GPU_MEMORY_GB:-48}"
@@ -283,6 +288,8 @@ args=(
     --vlm-model "$VLM_SERVED_MODEL_NAME"
     --vlm-model-path "$MODEL_PATH"
     --vlm-max-tokens "$VLM_MAX_TOKENS"
+    --vlm-init-retry-max-tokens "$VLM_INIT_RETRY_MAX_TOKENS"
+    --vlm-model-context-limit "$VLM_MAX_MODEL_LEN"
     --vlm-point-coordinate-space "$VLM_POINT_COORDINATE_SPACE"
     --f2g-url "http://$F2G_HOST:$F2G_PORT"
     --pre-eval-gpu-snapshot "$GPU_BASELINE_FILE"

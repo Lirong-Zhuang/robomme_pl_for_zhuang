@@ -384,7 +384,14 @@ def _runtime_user_sections(phase: str, *, uses_video: bool, uses_keyframes: bool
             "Saved keyframe evidence for planning\n{saved_keyframe}",
         ))
     if phase == "first_planning":
-        sections.append("Initial observations in chronological order\n{current_observations}")
+        sections.extend((
+            "Initial observations in chronological order\n{current_observations}",
+            "Plan the complete sequence that the supplied evidence supports, or its known prefix. "
+            "Each subgoal_sequence entry contains subgoal_key, subgoal, and arguments. "
+            "Repeat the first entry as next_subgoal_key, next_subgoal, and arguments. "
+            "Do not verify an action yet.",
+        ))
+        fields = "subgoal_sequence, next_subgoal_key, next_subgoal, arguments, and grounding"
     else:
         sections.extend((
             "Previously completed subgoal texts\n{task_state}",
@@ -395,9 +402,19 @@ def _runtime_user_sections(phase: str, *, uses_video: bool, uses_keyframes: bool
             "Final post-action observation\n{current_observation}",
             "Current subgoal sequence or known prefix\n{current_subgoal_sequence}",
             "Verify from the process and final observations together, describe the visible outcome, "
-            "and select the next active subgoal.",
+            "and select the next active subgoal. Use completed, incomplete, or failed for status. "
+            "Keep the current subgoal and arguments on incomplete. To stop, use STOP for both "
+            "next-subgoal fields, with empty arguments and no grounding targets.",
         ))
-    return [*sections, "Return the JSON object required by the system prompt."]
+        fields = "status, description, next_subgoal_key, next_subgoal, arguments, and grounding"
+    if uses_keyframes:
+        sections.append(
+            "If the active policy can accept an eligible frame, return its exact supplied observation "
+            "ID as keyframe_save; otherwise return null. In follow-up, use the policy's description "
+            "instruction to describe the saved visual evidence."
+        )
+        fields += ", plus keyframe_save"
+    return [*sections, f"Return one JSON object with exactly {fields}. Do not output action_name."]
 
 
 def validate_task_config(

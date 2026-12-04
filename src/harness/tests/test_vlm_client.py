@@ -145,6 +145,27 @@ class VLMClientMessageTest(unittest.TestCase):
                 self.assertEqual(client.last_usage, {"prompt_tokens": 9, "completion_tokens": 512})
                 self.assertEqual(client.metrics()["planning_phases"]["init_planning"]["vlm_inference"]["steps"], 1)
 
+    def test_init_retry_budget_respects_context_and_leaves_other_calls_at_default(self) -> None:
+        reply = {"choices": [{"message": {"content": "{}"}}]}
+        with mock.patch.object(
+            AgenticVLMClient, "_request_json", side_effect=[{"data": [{"id": "qwen-test"}]}, reply, reply]
+        ) as request:
+            client = AgenticVLMClient(
+                "127.0.0.1", 8000, model_name="qwen-test", model_path=".", max_tokens=8192,
+                init_retry_max_tokens=16384, model_context_limit=32768,
+            )
+            self.assertEqual(client.init_length_retry_budget(8192), 8192)
+            client.last_usage = {"prompt_tokens": 5000}
+            self.assertEqual(client.init_length_retry_budget(8192), 16384)
+            client.last_usage = {"prompt_tokens": 21000}
+            budget = client.init_length_retry_budget(8192)
+            self.assertEqual(budget, 11256)
+            messages = [{"role": "user", "content": "Return JSON."}]
+            client.infer_json(messages=messages, planning_phase="init_planning", max_tokens=budget)
+            client.infer_json(messages=messages, planning_phase="in_task_planning")
+            self.assertEqual(request.call_args_list[1].args[2]["max_tokens"], budget)
+            self.assertEqual(request.call_args_list[2].args[2]["max_tokens"], 8192)
+
 
 if __name__ == "__main__":
     unittest.main()

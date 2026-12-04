@@ -101,6 +101,8 @@ class AgenticVLMClient:
         model_name: str,
         model_path: str,
         max_tokens: int,
+        init_retry_max_tokens: int | None = None,
+        model_context_limit: int | None = None,
         timeout_seconds: float = 600,
     ) -> None:
         self.host = host
@@ -108,6 +110,8 @@ class AgenticVLMClient:
         self.model_name = model_name
         self.model_path = str(Path(model_path).expanduser().resolve())
         self.max_tokens = max_tokens
+        self.init_retry_max_tokens = max(max_tokens, init_retry_max_tokens or max_tokens)
+        self.model_context_limit = model_context_limit
         self.timeout_seconds = timeout_seconds
         self.base_url = f"http://{host}:{port}"
         self._vlm_times_ms: list[float] = []
@@ -132,6 +136,17 @@ class AgenticVLMClient:
             "max_tokens": max_tokens,
             "endpoint": self.base_url,
         }
+
+    def init_length_retry_budget(self, previous_limit: int) -> int:
+        """Use available context on a truncated Init retry, with room for its correction."""
+
+        prompt_tokens = (self.last_usage or {}).get("prompt_tokens")
+        if self.model_context_limit is None or type(prompt_tokens) is not int or prompt_tokens < 0:
+            return previous_limit
+        # Only the short retry instructions change the messages. Leave slack for
+        # them and for minor differences in server chat-template accounting.
+        available = self.model_context_limit - prompt_tokens - 512
+        return max(previous_limit, min(self.init_retry_max_tokens, available))
 
     def _request_json(
         self,
@@ -183,6 +198,7 @@ class AgenticVLMClient:
         images: list[str] | None = None,
         planning_phase: str,
         timeout_seconds: float | None = None,
+        max_tokens: int | None = None,
     ) -> tuple[dict[str, Any], str, float, float]:
         if planning_phase not in PLANNING_PHASES:
             raise ValueError(
@@ -199,7 +215,7 @@ class AgenticVLMClient:
                 "messages": _openai_messages(messages, list(images or [])),
                 "temperature": 0.0,
                 "top_p": 1.0,
-                "max_tokens": self.max_tokens,
+                "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
                 "seed": 42,
                 "response_format": {"type": "json_object"},
             },

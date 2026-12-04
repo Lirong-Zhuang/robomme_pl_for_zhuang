@@ -50,6 +50,21 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "action mappings are inconsistent"):
             prepare_generated_task_config(config, catalog, task_name="BinFill")
 
+    def test_compact_init_can_omit_both_user_templates(self) -> None:
+        resources = Path(__file__).resolve().parents[1] / "resources"
+        catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())
+        config = json.loads((resources / "task_config_examples" / "task_goal_plus_keyframes.json").read_text())
+        for section in config["vlm_prompts"].values():
+            del section["user_prompt_template"]
+        restored = prepare_generated_task_config(config, catalog, task_name="ButtonUnmaskSwap")
+        first = restored["vlm_prompts"]["first_planning"]["user_prompt_template"]
+        followup = restored["vlm_prompts"]["followup_planning"]["user_prompt_template"]
+        self.assertIn("next_subgoal_key, next_subgoal, arguments, and grounding", first)
+        self.assertIn("{current_subgoal_sequence}", followup)
+        for template in (first, followup):
+            self.assertIn("plus keyframe_save", template)
+            self.assertIn("{keyframe_policy}", template)
+
     def test_binfill_followup_separates_verification_from_grounding(self) -> None:
         resources = Path(__file__).resolve().parents[1] / "resources"
         catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())

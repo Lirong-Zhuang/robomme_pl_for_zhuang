@@ -161,6 +161,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vlm-model", required=True)
     parser.add_argument("--vlm-model-path", required=True)
     parser.add_argument("--vlm-max-tokens", type=int, default=8192)
+    parser.add_argument("--vlm-init-retry-max-tokens", type=int, default=16384)
+    parser.add_argument("--vlm-model-context-limit", type=int, default=32768)
     parser.add_argument(
         "--vlm-point-coordinate-space",
         choices=sorted(VLM_POINT_COORDINATE_SPACES),
@@ -945,9 +947,21 @@ def _infer_and_commit(
     last_error: Exception | None = None
     rejected_output: dict[str, Any] | None = None
     attempt = 0
+    output_limit = client.max_tokens
+    compact_init = False
     while attempt < attempts:
         attempt += 1
         request_messages = [dict(message) for message in messages]
+        if compact_init:
+            request_messages[0]["content"] += (
+                "\n\nCompact Init response contract for this retry: "
+                "In vlm_prompts, return only system_prompt for first_planning and followup_planning. "
+                "Omit both user_prompt_template fields; the harness supplies those templates. "
+                "Keep each system_prompt short: list the configured subgoal keys and exact actions, "
+                "then state only the current task's sequence, identity, memory, and recovery rules. "
+                "Omit per-subgoal JSON examples and boilerplate grounding rules in these prompts; "
+                "the harness supplies the runtime format. Keep the remaining task_config.v1 fields."
+            )
         if isinstance(last_error, VLMJSONResponseError):
             reason = (
                 "The previous reply hit the output limit. Keep the prompt strings concise while preserving the required fields. "
@@ -980,6 +994,7 @@ def _infer_and_commit(
                 images=images,
                 planning_phase=planning_phase,
                 timeout_seconds=request_timeout,
+                max_tokens=output_limit,
             )
         except Exception as error:
             if (
@@ -1002,11 +1017,15 @@ def _infer_and_commit(
                         "vlm_latency_ms": error.vlm_latency_ms,
                         "request_to_json_ms": error.request_to_json_ms,
                         "finish_reason": error.finish_reason,
+                        "max_tokens": output_limit,
                         "validation_error": f"{type(error).__name__}: {error}",
                     }
                 )
             if attempt == attempts:
                 raise
+            if error.finish_reason == "length":
+                output_limit = client.init_length_retry_budget(output_limit)
+                compact_init = True
             last_error = error
             rejected_output = None
             continue
@@ -1025,6 +1044,7 @@ def _infer_and_commit(
                         "raw_response": raw,
                         "vlm_latency_ms": latency,
                         "request_to_json_ms": request_latency,
+                        "max_tokens": output_limit,
                         "validation_error": f"{type(error).__name__}: {error}",
                     }
                 )
@@ -1043,6 +1063,7 @@ def _infer_and_commit(
                         "raw_response": raw,
                         "vlm_latency_ms": latency,
                         "request_to_json_ms": request_latency,
+                        "max_tokens": output_limit,
                         "validation_error": None,
                     }
                 )
@@ -1206,6 +1227,7 @@ def _generate_task_config(
                 "vlm_latency_ms": attempt["vlm_latency_ms"],
                 "request_to_json_ms": attempt["request_to_json_ms"],
                 "usage": client.last_usage,
+                "max_tokens": attempt["max_tokens"],
                 "finish_reason": attempt.get("finish_reason"),
                 "validation_error": attempt["validation_error"],
             }
@@ -2053,6 +2075,8 @@ def main() -> None:
         ("planner_attempts", args.planner_attempts),
         ("grounding_camera_resolution", args.grounding_camera_resolution),
         ("vlm_max_tokens", args.vlm_max_tokens),
+        ("vlm_init_retry_max_tokens", args.vlm_init_retry_max_tokens),
+        ("vlm_model_context_limit", args.vlm_model_context_limit),
     ):
         if value < 1:
             raise ValueError(f"{name} must be positive")
@@ -2080,6 +2104,8 @@ def main() -> None:
         model_name=args.vlm_model,
         model_path=args.vlm_model_path,
         max_tokens=args.vlm_max_tokens,
+        init_retry_max_tokens=args.vlm_init_retry_max_tokens,
+        model_context_limit=args.vlm_model_context_limit,
     )
     if client.server_metadata.get("protocol") != "agentic_vllm_openai_v1":
         raise RuntimeError(f"wrong VLM protocol: {client.server_metadata}")
@@ -2102,6 +2128,8 @@ def main() -> None:
         "vlm_model_name": client.server_metadata.get("model_name"),
         "vlm_model_path": client.server_metadata.get("model_path"),
         "vlm_max_tokens": client.server_metadata.get("max_tokens"),
+        "vlm_init_retry_max_tokens": client.init_retry_max_tokens,
+        "vlm_model_context_limit": client.model_context_limit,
         "vlm_point_coordinate_space": args.vlm_point_coordinate_space,
         "f2g_checkpoint": f2g_health.get("checkpoint"),
     }
@@ -2117,7 +2145,10 @@ def main() -> None:
         if "max_subgoal_attempts" in existing_config:
             existing_config.pop("max_subgoal_attempts")
             config_was_migrated = True
-        for key in ("vlm_point_coordinate_space", "max_episode_seconds"):
+        for key in (
+            "vlm_point_coordinate_space", "max_episode_seconds",
+            "vlm_init_retry_max_tokens", "vlm_model_context_limit",
+        ):
             if key not in existing_config:
                 existing_config[key] = requested_config[key]
                 config_was_migrated = True
@@ -2263,6 +2294,8 @@ def main() -> None:
         },
         "gpu_before_eval": pre_eval_gpu,
         "vlm": metrics,
+        "vlm_init_retry_max_tokens": client.init_retry_max_tokens,
+        "vlm_model_context_limit": client.model_context_limit,
         "f2g": f2g_health,
         "depth_scale": args.depth_scale,
         "grounding_camera_resolution": args.grounding_camera_resolution,
