@@ -288,6 +288,11 @@ def run_init_planning(
                     for example_id in ids
                 }
             else:
+                if can_read_examples and not read_ids:
+                    raise ValueError(
+                        'read at least one exemplar before submitting the config; '
+                        'first return {"read_example":{"ids":["id_from_index"]}}'
+                    )
                 config = prepare_generated_task_config(value, catalog, task_name=task_name)
 
         infer_round(messages, validate)

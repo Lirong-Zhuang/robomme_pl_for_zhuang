@@ -12,7 +12,7 @@ Ordinary localization of a target that the goal already identifies does not requ
 
 ## Select and read examples as needed
 
-This index describes evidence patterns. Full example JSON is available only through `read_example`. Choose IDs by the evidence gap in the current task. Request one if it provides enough structural guidance, combine IDs if each covers a separate gap, or proceed without an example if the current evidence and output contract are sufficient.
+This index describes evidence patterns. Your first response must request at least one example through `read_example`; the harness will then disclose the full JSON for the selected IDs. Choose a single exemplar when it provides enough structural guidance. Combine IDs when each covers a separate evidence gap. When the task goal and live views are sufficient, read `task_goal_only` to see the minimal structure. Submit the task configuration only after receiving at least one exemplar.
 
 | ID | Evidence needed | Structure to study |
 | --- | --- | --- |

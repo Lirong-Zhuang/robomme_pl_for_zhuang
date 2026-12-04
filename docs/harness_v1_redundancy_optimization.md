@@ -2,18 +2,19 @@
 
 - 基线提交 `f7fd775`，原分支 `dev_agentic`，改动分支 `dev_agentic_redundance_optimization`。
 - 设计依据：[Harness v1｜VLM 调用与信息来源](https://app.notion.com/p/42981b39a9e580e99527d1ec17cca03b)。本文只记录该页衍生的冗余优化，不涵盖 v2 迁移。
-- 批次 1 已实现，涉及方案 #1–2。当前 Init 提示词版本 `minimal_task_config_v40_visible_button_press_cycle_on_demand_examples_v2`。部署端消融尚未运行。
+- 批次 1 已实现，涉及方案 #1–2。当前 Init 提示词版本 `minimal_task_config_v40_visible_button_press_cycle_on_demand_examples_v3`。部署端消融尚未运行。
 
 | 按需读取版本 | 变化 |
 | --- | --- |
 | `on_demand_examples_v1`（`da9f062`） | 引入按 ID 读取的渐进式披露。 |
 | `on_demand_examples_v2` | 保留按需读取，扩展证据选择索引。系统提示和每次读取结果均要求按当前任务重推动作、目标、验收和运行时提示。曾加入按文本比较示例的检查，后因 BinFill 的合法配置也会被拦截而移除。校验以当前任务的动作兼容性和配置有效性为准。 |
+| `on_demand_examples_v3` | 默认按需模式要求先读取至少一份示例。首轮应返回 `read_example`，服务端返回所选正文后才接受 TaskConfig。示例仍由模型选择，可继续读取互补示例。 |
 
 ## 批次 1 的接口和边界
 
 生产入口是 `scripts/eval_agentic.sh` → `examples/robomme/eval_agentic.py` → `src/harness/init_planning.py`。默认 `on_demand`。首个 Init 请求携带完整可信动作目录、原有任务资料及[任务配置示例选择索引（Task Configuration Exemplar Selection Index）](../src/harness/resources/task_config_examples/task_config_exemplar_index.md)。完整 README 和示例 JSON 正文不进入首个请求。
 
-VLM 一轮可以直接返回最终 `task_config.v1`，也可以返回以下 JSON 请求：
+默认按需模式下，VLM 首轮必须返回以下 JSON 请求。Harness 成功返回至少一份示例正文后，才接受最终 `task_config.v1`：
 
 ```json
 {"read_example":{"ids":["video_list","keyframe_single"]}}
@@ -29,7 +30,7 @@ TaskConfig schema、first/follow-up 的输入输出、观测路径、历史图�
 
 | 编号 | 意见来源与对应位置 | 处理方式 |
 | --- | --- | --- |
-| 1 | 代码审计发现 Init 预读完整候选；用户决定让 VLM 按需选取。Notion §2 `task_config_examples`。 | **批次 1 已实现**。通过 `read_example` 按选中的 ID 读取，支持单选、多选及无需读取。 |
+| 1 | 代码审计发现 Init 预读完整候选；用户决定让 VLM 按需选取。Notion §2 `task_config_examples`。 | **批次 1 已实现**。通过 `read_example` 按选中的 ID 读取。默认至少读取一份，可继续读取互补示例。 |
 | 2 | 代码审计建议精简 README；用户提出可从短索引选一份或组合。Notion §2 示例索引。 | **批次 1 已实现**。短索引独立于开发者 README，按证据需求描述示例。 |
 | 3 | 代码审计发现重复发送绝对路径；用户选择相对路径。Notion §3–5 观测、关键帧和修复图片。 | **批次 2**。序列化时相对于 `run_dir`，上传前按同一基准还原。用文件校验和与顺序验证实际附件一致。 |
 | 4 | 用户质疑视频列表字段；代码审计确认两份序列同源，同时后续规划实际读取序列。Notion §4 两份计划。 | **暂缓**。保留 first 生成的计划，以及 follow-up 的两份序列。 |
@@ -55,14 +56,14 @@ TASKS='BinFill,PickHighlight,ButtonUnmaskSwap' \
   bash scripts/eval_agentic.sh
 
 TASKS='BinFill,PickHighlight,ButtonUnmaskSwap' \
-  TASK_CONFIG_EXAMPLE_MODE=on_demand RUN_NAME=redundancy_b1_on_demand_v2 \
+  TASK_CONFIG_EXAMPLE_MODE=on_demand RUN_NAME=redundancy_b1_on_demand_v3 \
   bash scripts/eval_agentic.sh
 ```
 
 默认启用示例。`USE_TASK_CONFIG_EXAMPLES=false` 或 Python 入口的 `--no-use-task-config-examples` 可运行额外的无示例对照，使用第三个运行名。`run_config.json` 记录有效模式和提示词版本；旧 run 被识别为 `embedded` 或 `disabled`，禁止直接跨模式续跑。独立的 `test_init_planning_vlm.py` 仍保留原来的嵌入式测试路径，批次 1 对照以生产入口为准。
 
 - Init 日志在 `<run_dir>/vlm_logs/<task>_init_planning.json`。每轮记录 `round`、`attempt`、模型响应、校验错误、延迟以及服务器返回的 `usage`。无法解析的 JSON 也记录在日志里，其 `output` 为 `null`，原文在 `raw_response`，结束原因在 `finish_reason`。`length` 表示服务端因生成上限结束了这次输出。此类失败会在同一轮的 `--planner-attempts` 预算内重试，要求重新输出完整 JSON。它们和正常调用一起计入成本。按任务对所有轮次及重试求和，分别比较 `prompt_tokens`、`completion_tokens`、总耗时和请求数。`usage` 缺失记为缺测。HTTP 错误仍需查看服务日志。
-- 先看配置通过率和所读示例的适配性：目标足够的任务可零读或单选，单帧线索和多时点追踪分别核对，另用一个同时需要演示与关键帧的任务（如 `VideoRepick`）检查模型能按需组合。再比较各任务的闭环成功率，单独报告 `task_goal_only` 和关键帧组。若针对陌生任务测试，勿新增按任务名固定示例的规则。
+- 先看配置通过率和所读示例的适配性。目标和实时观察已经足够的任务通常读取一份 `task_goal_only` 即可。单帧线索和多时点追踪分别核对，另用一个同时需要演示与关键帧的任务（如 `VideoRepick`）检查模型能按需组合。再比较各任务的闭环成功率，单独报告 `task_goal_only` 和关键帧组。若针对陌生任务测试，勿新增按任务名固定示例的规则。
 
 按需读取 v1 的本地静态对照中，首个 Init 请求的 system + user 文本长度从约 9.4 万字符降至约 4.0 万字符（`BinFill`、`PickHighlight`），`ButtonUnmaskSwap` 从约 11.2 万降至约 4.1 万字符。该结果只计首个请求，不含后续读取及重试，也不等同于总 token 节省量。v2 使用更详尽的索引，以上数字为历史参考。
 
@@ -83,7 +84,9 @@ PYTHONPATH=src python -m pytest -q \
   src/harness/tests/test_task_memory.py
 ```
 
-按需读取测试覆盖基线嵌入、首轮无示例正文、按 ID 读取及组合、拒绝无效或重复 ID、直接输出新配置和原有任务内状态行为。测试集还包含 `test_eval_metrics.py` 和 `test_action_catalog.py`。需要 GPU 环境才能回答真实模型选择、总 token 收益和闭环成功率问题。
+按需读取测试覆盖基线嵌入、首轮仅提供索引、拒绝未读示例就提交配置、按 ID 读取及组合、拒绝无效或重复 ID、显式关闭示例后的直出方案和原有任务内状态行为。测试集还包含 `test_eval_metrics.py` 和 `test_action_catalog.py`。需要 GPU 环境才能回答真实模型选择、总 token 收益和闭环成功率问题。
+
+按需读取 v3 本地回归共 123 项通过。用模拟 vLLM 跑生产 Init 入口时，未读就提交的 BinFill 配置触发同轮重试。日志随后记录成功的 `output.read_example.ids`，其 `validation_error` 为 `null`，下一轮才写入最终配置。
 
 Init 无效 JSON 重试补丁后，同组测试共 70 项通过。另用模拟 vLLM 响应验证了截断后重试成功、达到预算后报错、任务内规划仍沿用原有错误处理。此次补丁没有更改索引、提示词版本或配置 schema。
 

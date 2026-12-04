@@ -398,6 +398,8 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         self.assertIn("`keyframe_sequence`", user)
         self.assertIn("not a task, action or destination", system)
         self.assertIn("Apply the pattern to the current task", user)
+        self.assertIn("Your first reply must be a single read request", system)
+        self.assertIn("before generating task_config.v1", user)
         self.assertNotIn("README.md", user)
         self.assertNotIn("task_goal_plus_keyframes.json", user)
         self.assertNotIn('"schema_version":"task_config.v1"', user)
@@ -506,30 +508,50 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "sequence requires a stop_when"):
             prepare_generated_task_config(config, catalog, task_name="ButtonUnmaskSwap")
 
-    def test_init_allows_no_example_read_and_preserves_no_examples_mode(self) -> None:
+    def test_on_demand_rejects_config_until_an_example_has_been_read(self) -> None:
         from harness import init_planning
 
         fixture = json.loads(
             (init_planning.EXAMPLE_SELECTION_INDEX_PATH.parent / "task_goal_only.json").read_text(encoding="utf-8")
         )
-        for use_examples in (True, False):
-            with self.subTest(use_examples=use_examples):
-                def infer_round(messages, validate):
-                    self.assertEqual(len(messages), 2)
-                    self.assertEqual("read_example" in messages[0]["content"], use_examples)
-                    if not use_examples:
-                        with self.assertRaisesRegex(ValueError, "unavailable"):
-                            validate({"read_example": {"ids": ["task_goal_only"]}}, 1)
+        def infer_round(messages, validate):
+            if len(messages) == 2:
+                with self.assertRaisesRegex(ValueError, "read at least one exemplar"):
                     validate(fixture, 1)
+                validate({"read_example": {"ids": ["task_goal_only"]}}, 2)
+            else:
+                self.assertIn("read_example results", messages[-1]["content"])
+                validate(fixture, 1)
 
-                with mock.patch.object(init_planning, "_load_json", wraps=init_planning._load_json) as load:
-                    result = run_init_planning(
-                        task_name="BinFill", output_path=Path("unused.json"), use_examples=use_examples,
-                        example_mode="on_demand", verification_k=3, verification_interval=16,
-                        infer_round=infer_round,
-                    )
-                self.assertEqual(result, fixture)
-                self.assertEqual([call.args[0].name for call in load.call_args_list], ["action_catalog.json"])
+        result = run_init_planning(
+            task_name="BinFill", output_path=Path("unused.json"), use_examples=True,
+            example_mode="on_demand", verification_k=3, verification_interval=16,
+            infer_round=infer_round,
+        )
+        self.assertEqual(result, fixture)
+
+    def test_explicit_no_examples_mode_can_submit_a_config_directly(self) -> None:
+        from harness import init_planning
+
+        fixture = json.loads(
+            (init_planning.EXAMPLE_SELECTION_INDEX_PATH.parent / "task_goal_only.json").read_text(encoding="utf-8")
+        )
+
+        def infer_round(messages, validate):
+            self.assertEqual(len(messages), 2)
+            self.assertNotIn("read_example", messages[0]["content"])
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                validate({"read_example": {"ids": ["task_goal_only"]}}, 1)
+            validate(fixture, 2)
+
+        with mock.patch.object(init_planning, "_load_json", wraps=init_planning._load_json) as load:
+            result = run_init_planning(
+                task_name="BinFill", output_path=Path("unused.json"), use_examples=False,
+                example_mode="on_demand", verification_k=3, verification_interval=16,
+                infer_round=infer_round,
+            )
+        self.assertEqual(result, fixture)
+        self.assertEqual([call.args[0].name for call in load.call_args_list], ["action_catalog.json"])
 
     def test_tool_prompt_transport_remains_available(self) -> None:
         messages = build_task_init_messages(

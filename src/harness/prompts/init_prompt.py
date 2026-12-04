@@ -23,7 +23,7 @@ from .task_description import get_task_description
 TASK_CONFIG_SCHEMA_VERSION = "task_config.v1"
 INIT_PROMPT_VERSION = "minimal_task_config_v40_visible_button_press_cycle"
 DIRECT_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_direct_json_v1"
-ON_DEMAND_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_on_demand_examples_v2"
+ON_DEMAND_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_on_demand_examples_v3"
 
 
 @dataclass(frozen=True)
@@ -205,11 +205,12 @@ _ON_DEMAND_EXAMPLE_RESOURCE_INSTRUCTIONS = """On-demand example procedure:
 1. The user message contains the trusted action catalog and an example selection index.
    Infer the required information sources from the current task description and notes.
    The chosen example ID describes an evidence pattern, not a task, action or destination.
-2. Read only examples that help with the structure needed for this task. If you need examples,
-   return a single JSON object of this form: {"read_example":{"ids":["id_from_index"]}}.
-   You may batch complementary IDs in one request. The harness returns their contents in
-   the next message. Use only IDs listed in the index, and do not request an ID again after
-   receiving it. If the task is clear without examples, generate the config directly.
+2. Before drafting the config, choose and read at least one exemplar, even when the task
+   goal looks sufficient. Your first reply must be a single read request:
+   {"read_example":{"ids":["id_from_index"]}}. Wait for the harness to return the contents
+   before submitting a config. Read one relevant exemplar when it suffices; batch or request
+   additional IDs only for complementary evidence. Use IDs from the index and do not request
+   an ID again after receiving it.
 3. Use returned examples only for structure and evidence flow. Derive subgoal keys and
    templates, action mappings, acceptance criteria, ordering, stop condition, and both
    runtime system prompts anew for the current task. Never copy a reference config or
@@ -604,8 +605,9 @@ DIRECT_INIT_SYSTEM_PROMPT_WITHOUT_TASK_CONFIG_EXAMPLE = _build_init_system_promp
 )
 ON_DEMAND_INIT_SYSTEM_PROMPT = _build_init_system_prompt(
     _ON_DEMAND_EXAMPLE_RESOURCE_INSTRUCTIONS,
-    "On each turn, return exactly one JSON object. Either request examples using read_example "
-    "or return the complete task_config.v1 JSON object itself. Do not combine the two forms. "
+    "On each turn, return exactly one JSON object. Use read_example as your first response. "
+    "After receiving at least one exemplar, return the complete task_config.v1 JSON or request "
+    "additional unread examples. Do not combine the two forms. "
     "The harness validates and persists the final config. Do not include markdown or commentary.",
 )
 # Backward-compatible name: the original prompt includes a config example.
@@ -689,8 +691,8 @@ consulting a task-config example and return one complete task_config.v1 JSON obj
 
 ON_DEMAND_INIT_USER_TEMPLATE = _INIT_USER_INPUTS + """
 
-Use the selection index below if an example would help. Request relevant example IDs
-through read_example, or return the complete task_config.v1 JSON directly.
+Use the selection index below to choose at least one relevant example. Respond first
+with a read_example request. Wait for the exemplar before generating task_config.v1.
 """
 
 

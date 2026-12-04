@@ -954,8 +954,9 @@ def _infer_and_commit(
         request_messages = [dict(message) for message in messages]
         if compact_init:
             request_messages[0]["content"] += (
-                "\n\nCompact Init response contract for this retry: "
-                "In vlm_prompts, return only system_prompt for first_planning and followup_planning. "
+                "\n\nCompact Init response contract for this retry, once the example protocol permits "
+                "submitting a task config: In vlm_prompts, return only system_prompt for first_planning "
+                "and followup_planning. "
                 "Omit both user_prompt_template fields; the harness supplies those templates. "
                 "Keep each system_prompt short: list the configured subgoal keys and exact actions, "
                 "then state only the current task's sequence, identity, memory, and recovery rules. "
