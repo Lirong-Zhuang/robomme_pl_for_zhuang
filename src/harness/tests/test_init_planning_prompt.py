@@ -20,6 +20,36 @@ from harness.task_memory import TaskMemory
 
 
 class DirectInitPlanningPromptTests(unittest.TestCase):
+    def test_missing_grounding_heading_is_rendered_from_catalog_at_runtime(self) -> None:
+        resources = Path(__file__).resolve().parents[1] / "resources"
+        catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())
+        config = json.loads((resources / "task_config_examples" / "task_goal_only.json").read_text())
+        contracts = {action["name"]: action["perception"] for action in catalog["actions"]}
+        for prompt in config["vlm_prompts"].values():
+            before, _, grounding = prompt["system_prompt"].partition("\n\nVLM grounding\n")
+            _, _, output = grounding.partition("\n\nOutput\n")
+            prompt["system_prompt"] = f"{before}\n\nOutput\n{output}"
+
+        validated = prepare_generated_task_config(config, catalog, task_name="BinFill")
+        for phase, prompt in validated["vlm_prompts"].items():
+            with self.subTest(phase=phase):
+                original = prompt["system_prompt"]
+                self.assertNotIn("VLM grounding", original)
+                rendered = render_grounding_prompt(
+                    original, validated["subgoals"], contracts.__getitem__, "normalized_1000"
+                )
+                self.assertEqual(rendered.count("\nVLM grounding\n"), 1)
+                self.assertIn("pickup_cube: object:", rendered)
+                self.assertIn("normalized to 0–1000 on current_front", rendered)
+                self.assertIn("not_required", rendered)
+                self.assertLess(rendered.index("\nVLM grounding\n"), rendered.index("\nOutput\n"))
+
+        config["vlm_prompts"]["first_planning"]["system_prompt"] = config["vlm_prompts"]["first_planning"][
+            "system_prompt"
+        ].replace("solve_pickup", "unknown_action")
+        with self.assertRaisesRegex(ValueError, "action mappings are inconsistent"):
+            prepare_generated_task_config(config, catalog, task_name="BinFill")
+
     def test_binfill_followup_separates_verification_from_grounding(self) -> None:
         resources = Path(__file__).resolve().parents[1] / "resources"
         catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())
@@ -401,7 +431,7 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         second_result = requests[2][-1]["content"].split("\n", 1)[1].split("\n\n", 1)[0]
         self.assertEqual(set(json.loads(second_result)), {"task_goal_only"})
 
-    def test_on_demand_rejects_binfill_exemplar_copied_into_pick_xtimes(self) -> None:
+    def test_on_demand_rejects_exemplar_config_and_system_prompt_copies(self) -> None:
         from harness import init_planning
 
         fixture = json.loads(
@@ -420,13 +450,55 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
                     validate(changed_only_notes, 1)
                 validate(fixture, 2)
 
-        with self.assertRaisesRegex(ValueError, r"configuration copies exemplar 'task_goal_only'.*PickXtimes"):
+        with self.assertRaisesRegex(ValueError, r"configuration copies exemplar 'task_goal_only'.*BinFill"):
             run_init_planning(
-                task_name="PickXtimes", output_path=Path("unused.json"), use_examples=True,
+                task_name="BinFill", output_path=Path("unused.json"), use_examples=True,
                 example_mode="on_demand", verification_k=3, verification_interval=16,
                 infer_round=infer_round,
             )
         self.assertEqual(calls, 2)
+
+    def test_wrong_known_task_actions_are_rejected_before_episode(self) -> None:
+        from harness import init_planning
+
+        resources = init_planning.EXAMPLE_SELECTION_INDEX_PATH.parent
+        binfill = json.loads((resources / "task_goal_only.json").read_text(encoding="utf-8"))
+        catalog = json.loads(init_planning.ACTION_CATALOG_PATH.read_text(encoding="utf-8"))
+        with self.assertRaisesRegex(ValueError, r"PickXtimes.*solve_put_into_bin.*solve_putonto_target"):
+            prepare_generated_task_config(binfill, catalog, task_name="PickXtimes")
+        place = json.dumps(binfill).replace("solve_put_into_bin", "solve_putonto_target")
+        self.assertEqual(prepare_generated_task_config(json.loads(place), catalog, task_name="PickXtimes")
+                         ["subgoals"][1]["action_name"], "solve_putonto_target")
+        with self.assertRaisesRegex(ValueError, r"SwingXtimes.*solve_putonto_target.*solve_putdown"):
+            prepare_generated_task_config(json.loads(place), catalog, task_name="SwingXtimes")
+
+    def test_preflight_repairs_invalid_templates_and_rejects_invalid_runtime_settings(self) -> None:
+        from harness import init_planning
+
+        resources = init_planning.EXAMPLE_SELECTION_INDEX_PATH.parent
+        catalog = json.loads(init_planning.ACTION_CATALOG_PATH.read_text(encoding="utf-8"))
+        config = json.loads((resources / "task_goal_plus_keyframes.json").read_text(encoding="utf-8"))
+        first = config["vlm_prompts"]["first_planning"]
+        followup = config["vlm_prompts"]["followup_planning"]
+        first["user_prompt_template"] += '\nReturn {"grounding": null}.'
+        del followup["user_prompt_template"]
+        followup["system_prompt"] = followup["system_prompt"].replace(
+            init_planning.REQUIRED_FOLLOWUP_STATE_PHRASE.capitalize(), ""
+        )
+        repaired = prepare_generated_task_config(config, catalog, task_name="ButtonUnmaskSwap")
+        for phase in ("first_planning", "followup_planning"):
+            template = repaired["vlm_prompts"][phase]["user_prompt_template"]
+            self.assertIn("{keyframe_policy}", template)
+            self.assertNotIn('{"grounding": null}', template)
+        self.assertIn("{current_subgoal_sequence}", repaired["vlm_prompts"]["followup_planning"]["user_prompt_template"])
+
+        config["verification"]["interval"] = 0
+        with self.assertRaisesRegex(ValueError, "verification.interval must be a positive integer"):
+            prepare_generated_task_config(config, catalog, task_name="ButtonUnmaskSwap")
+        config["verification"]["interval"] = 16
+        config["keyframes"][1]["stop_when"] = None
+        with self.assertRaisesRegex(ValueError, "sequence requires a stop_when"):
+            prepare_generated_task_config(config, catalog, task_name="ButtonUnmaskSwap")
 
     def test_init_allows_no_example_read_and_preserves_no_examples_mode(self) -> None:
         from harness import init_planning

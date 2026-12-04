@@ -54,6 +54,7 @@ from harness.grounding_prompt import render_grounding_prompt
 from harness.grounding_prompt import render_subgoal_arguments
 from harness.init_planning import ACTION_CATALOG_PATH
 from harness.init_planning import EXAMPLE_MODES
+from harness.init_planning import REQUIRED_FOLLOWUP_STATE_PHRASE
 from harness.init_planning import init_prompt_version
 from harness.init_planning import run_init_planning
 from harness.init_planning import validate_task_config
@@ -719,6 +720,8 @@ def _build_planner_messages(
         prompt["system_prompt"], task_config["subgoals"], contracts.contract, point_coordinate_space
     )
     first_plan = prompt_name == "first_planning"
+    if not first_plan and REQUIRED_FOLLOWUP_STATE_PHRASE not in " ".join(system_prompt.casefold().split()):
+        system_prompt += "\n\n" + REQUIRED_FOLLOWUP_STATE_PHRASE.capitalize()
     system_prompt += "\n\n" + render_subgoal_arguments(resolver, first_plan=first_plan)
     if "keyframe_policy" in inputs:
         system_prompt += (
@@ -831,6 +834,9 @@ def _validate_next_grounding(
         subgoal=output.get("next_subgoal"),
         arguments=output.get("arguments", {}),
     )
+    # Check executor-owned arguments before committing the next action so a
+    # malformed side or direction is retried as planning rather than executed.
+    resolve_action_arguments(resolved.action_name, subgoal=resolved.subgoal, arguments=resolved.arguments)
     def validate(value: Any) -> dict[str, Any]:
         adapted = contracts.adapt_vlm_output(resolved.action_name, value, semantic_arguments=resolved.arguments)
         pixels = convert_vlm_grounding_to_pixels(
@@ -955,8 +961,11 @@ def _infer_and_commit(
             correction = (
                 "\n\nYour previous JSON was rejected by the trusted harness: "
                 f"{type(last_error).__name__}: {last_error}.\n"
-                f"Rejected response data: {_render_value(rejected_output)}\n"
-                "Correct the rejected fields using the supplied evidence and field rules. "
+            )
+            if planning_phase != "init_planning":
+                correction += f"Rejected response data: {_render_value(rejected_output)}\n"
+            correction += (
+                "Correct the response using the supplied evidence and field rules. "
                 "Return the complete JSON object only."
             )
             request_messages[-1]["content"] += correction.replace("<image>", r"\u003cimage>")
@@ -2125,6 +2134,7 @@ def main() -> None:
     records_path = run_dir / "episodes.jsonl"
     completed: set[tuple[int, str, int]] = set()
     records: list[dict[str, Any]] = []
+    init_failures: dict[str, dict[str, Any]] = {}
     if records_path.exists() and not args.overwrite:
         for line in records_path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
@@ -2142,6 +2152,8 @@ def main() -> None:
             for episode_id in episode_ids
         ]
         task_completed = sum(key in completed for key in requested)
+        if task_completed == len(requested):
+            continue
         progress = tqdm(
             total=len(requested),
             initial=task_completed,
@@ -2154,32 +2166,41 @@ def main() -> None:
         )
         try:
             path = run_dir / "task_configs" / f"{task}.json"
-            if path.exists() and not args.overwrite:
-                _status(f"[agentic] {task}: reusing init planning configuration")
-                config = json.loads(path.read_text(encoding="utf-8"))
-                catalog = json.loads(
-                    ACTION_CATALOG_PATH.read_text(encoding="utf-8")
-                )
-                task_config = validate_task_config(
-                    config,
-                    catalog,
-                    task_name=task,
-                )
-            else:
-                task_config = _generate_task_config(
-                    task=task,
-                    output_path=path,
-                    client=client,
-                    use_examples=args.use_task_config_examples,
-                    example_mode=args.task_config_example_mode,
-                    attempts=args.planner_attempts,
-                    verification_k=args.history_size,
-                    verification_interval=args.history_stride,
-                    attempt_log_path=(
-                        run_dir / "vlm_logs" / f"{task}_init_planning.json"
-                    ),
-                )
-                _status(f"[agentic] {task}: init planning finished")
+            init_log_path = run_dir / "vlm_logs" / f"{task}_init_planning.json"
+            try:
+                task_config = None
+                if path.exists() and not args.overwrite:
+                    config = json.loads(path.read_text(encoding="utf-8"))
+                    catalog = json.loads(ACTION_CATALOG_PATH.read_text(encoding="utf-8"))
+                    try:
+                        task_config = validate_task_config(config, catalog, task_name=task)
+                    except (ValueError, TypeError) as error:
+                        if task_completed:
+                            raise ValueError(f"cached config is invalid; use a new RUN_NAME: {error}") from error
+                        _status(f"[agentic] {task}: regenerating invalid cached config: {error}")
+                    else:
+                        _status(f"[agentic] {task}: reusing init planning configuration")
+                if task_config is None:
+                    task_config = _generate_task_config(
+                        task=task,
+                        output_path=path,
+                        client=client,
+                        use_examples=args.use_task_config_examples,
+                        example_mode=args.task_config_example_mode,
+                        attempts=args.planner_attempts,
+                        verification_k=args.history_size,
+                        verification_interval=args.history_stride,
+                        attempt_log_path=init_log_path,
+                    )
+                    _status(f"[agentic] {task}: init planning finished")
+            except (ValueError, TypeError) as error:
+                init_failures[task] = {
+                    "error": f"{type(error).__name__}: {error}",
+                    "unrun_episodes": len(requested) - task_completed,
+                    "init_log": str(init_log_path) if init_log_path.is_file() else None,
+                }
+                _status(f"[agentic] {task}: init planning failed: {init_failures[task]['error']}")
+                continue
             for repeat_id, task_name, episode_id in requested:
                 key = (repeat_id, task_name, episode_id)
                 if key in completed:
@@ -2248,6 +2269,7 @@ def main() -> None:
         "vlm_point_coordinate_space": args.vlm_point_coordinate_space,
         "init_prompt_version": init_prompt_version(example_mode),
         "task_config_example_mode": example_mode,
+        "init_failures": init_failures,
     }
     _write_json(run_dir / "summary.json", summary)
     client.close()
@@ -2256,10 +2278,10 @@ def main() -> None:
         f"[agentic] evaluation complete: {success_metrics['successes']}/{len(records)} successful, "
         f"{error_count} errors"
     )
-    if error_count:
+    if error_count or init_failures:
         _status(
             f"[agentic] evaluation failed: {error_count} episode error(s); "
-            f"details: {records_path}"
+            f"{len(init_failures)} task(s) failed init; details: {run_dir / 'summary.json'}"
         )
         raise SystemExit(1)
 

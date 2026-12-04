@@ -78,11 +78,15 @@ def render_grounding_prompt(
     block = "\n".join(lines)
     # Replace prose from existing task configs too, including stale coordinate rules.
     heading = r"(?im)^\s*(?:#{1,6}[ \t]+)?VLM grounding[ \t]*:?\s*\n"
+    output_heading = r"(?im)^(?:#{1,6}[ \t]+)?Output(?: format)?[ \t]*:?[ \t]*$"
     section = re.search(heading, system_prompt)
     if section is None:
+        output = re.search(output_heading, system_prompt)
+        if output is not None:
+            return f"{system_prompt[:output.start()].rstrip()}\n\n{block}\n\n{system_prompt[output.start():]}"
         return f"{system_prompt.rstrip()}\n\n{block}"
     following = system_prompt[section.end():]
-    output = re.search(r"(?im)^(?:#{1,6}[ \t]+)?Output(?: format)?[ \t]*:?[ \t]*$", following)
+    output = re.search(output_heading, following)
     if output is None:
         # Keep the phase instructions of a legacy prompt with a nonstandard heading.
         return f"{system_prompt.rstrip()}\n\n{block}\nUse this grounding block for the response."

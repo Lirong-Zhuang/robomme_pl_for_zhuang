@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import string
 from collections.abc import Callable
 from collections.abc import Mapping
 from pathlib import Path
@@ -42,6 +43,16 @@ EXAMPLE_FILENAMES = {
     "keyframe_sequence": "task_goal_plus_keyframes.json",
 }
 EXAMPLE_MODES = ("on_demand", "embedded")
+# These stock tasks have audited simulator targets and action adapters. This is
+# an execution capability check, separate from the model's exemplar choice.
+TASK_ACTIONS = {
+    "binfill": {"solve_pickup", "solve_put_into_bin", "solve_button"},
+    "pickxtimes": {"solve_pickup", "solve_putonto_target", "solve_button"},
+    "swingxtimes": {"solve_pickup", "solve_swingonto_whenhold", "solve_putdown", "solve_button"},
+    "pickhighlight": {"solve_pickup", "solve_putdown", "solve_button"},
+    "buttonunmask": {"solve_button", "solve_pickup_bin", "solve_putdown"},
+    "buttonunmaskswap": {"solve_button", "solve_pickup_bin", "solve_putdown"},
+}
 MULTI_KEYFRAME_EXAMPLE_PATH = EXAMPLES_INDEX_PATH.parent / "task_goal_plus_keyframes.json"
 COMMON_EXAMPLE_PATHS = tuple(
     EXAMPLES_INDEX_PATH.parent / filename
@@ -205,6 +216,11 @@ def build_init_planning_messages(
                 )
             )
     messages[1]["content"] += "\n".join(resources)
+    if allowed := TASK_ACTIONS.get(task_name.casefold()):
+        messages[1]["content"] += (
+            "\n\nExecutable actions for the current simulator task: "
+            + ", ".join(sorted(allowed)) + ". Use only those actions in the task config."
+        )
     evidence_constraint = keyframe_evidence_constraint(task_name)
     if on_demand:
         final_check = KEYFRAME_EVIDENCE_FINAL_CHECK.replace(
@@ -318,21 +334,58 @@ def run_init_planning(
 def prepare_generated_task_config(
     config: Mapping[str, Any], action_catalog: Mapping[str, Any], *, task_name: str
 ) -> dict[str, Any]:
-    """Fill a missing input template using the runtime contract, then validate."""
+    """Repair the input transport template when needed, then validate task semantics."""
 
     prompts = config.get("vlm_prompts")
-    followup = prompts.get("followup_planning") if isinstance(prompts, Mapping) else None
-    if isinstance(followup, Mapping) and set(followup) == {"system_prompt"}:
+    if isinstance(prompts, Mapping):
         planning = config.get("planning")
         sources = planning.get("information_sources") if isinstance(planning, Mapping) else None
-        sections = ["Task goal\n{task_goal}"]
-        if isinstance(sources, list) and "video_subgoal_list" in sources:
-            sections.append("Locked video-derived planning reference\n{video_subgoal_list}")
-        if config.get("keyframes"):
-            sections.extend((
-                "Applicable capture policy and save condition\n{keyframe_policy}",
-                "Saved keyframe evidence for planning\n{saved_keyframe}",
-            ))
+        uses_video = isinstance(sources, list) and "video_subgoal_list" in sources
+        uses_keyframes = bool(config.get("keyframes"))
+        normalized = dict(prompts)
+        for phase in ("first_planning", "followup_planning"):
+            prompt = normalized.get(phase)
+            if not isinstance(prompt, Mapping) or "system_prompt" not in prompt:
+                continue
+            sections = _runtime_user_sections(phase, uses_video=uses_video, uses_keyframes=uses_keyframes)
+            expected = _template_fields("\n\n".join(sections))
+            if _template_fields(prompt.get("user_prompt_template")) != expected:
+                normalized[phase] = dict(prompt, user_prompt_template="\n\n".join(sections))
+        config = dict(config, vlm_prompts=normalized)
+    return validate_task_config(
+        config, action_catalog, task_name=task_name, enforce_keyframe_scene_evidence=True
+    )
+
+
+def _template_fields(template: Any) -> set[str] | None:
+    """Parse the same format syntax the episode renderer will actually use."""
+    if not isinstance(template, str) or "<image>" in template:
+        return None
+    fields = set()
+    try:
+        for _, name, spec, conversion in string.Formatter().parse(template):
+            if name is None:
+                continue
+            if spec or conversion or not re.fullmatch(r"[a-z_]+", name):
+                return None
+            fields.add(f"{{{name}}}")
+    except ValueError:
+        return None
+    return fields
+
+
+def _runtime_user_sections(phase: str, *, uses_video: bool, uses_keyframes: bool) -> list[str]:
+    sections = ["Task goal\n{task_goal}"]
+    if uses_video and phase == "followup_planning":
+        sections.append("Locked video-derived planning reference\n{video_subgoal_list}")
+    if uses_keyframes:
+        sections.extend((
+            "Applicable capture policy and save condition\n{keyframe_policy}",
+            "Saved keyframe evidence for planning\n{saved_keyframe}",
+        ))
+    if phase == "first_planning":
+        sections.append("Initial observations in chronological order\n{current_observations}")
+    else:
         sections.extend((
             "Previously completed subgoal texts\n{task_state}",
             "Current subgoal\nKey: {current_subgoal_key}\nText: {current_subgoal}\n"
@@ -340,18 +393,11 @@ def prepare_generated_task_config(
             "Pre-action baseline\n{subgoal_start_observations}",
             "Chronological process observations, excluding the final frame\n{recent_observations}",
             "Final post-action observation\n{current_observation}",
-            "Current subgoal sequence\n{current_subgoal_sequence}",
-            "Verify from the process and final observations together and describe the visible "
-            "outcome. Select the next active subgoal using the supplied evidence. Return the "
-            "JSON object required by the system prompt.",
+            "Current subgoal sequence or known prefix\n{current_subgoal_sequence}",
+            "Verify from the process and final observations together, describe the visible outcome, "
+            "and select the next active subgoal.",
         ))
-        config = dict(config, vlm_prompts=dict(
-            prompts,
-            followup_planning=dict(followup, user_prompt_template="\n\n".join(sections)),
-        ))
-    return validate_task_config(
-        config, action_catalog, task_name=task_name, enforce_keyframe_scene_evidence=True
-    )
+    return [*sections, "Return the JSON object required by the system prompt."]
 
 
 def validate_task_config(
@@ -384,6 +430,13 @@ def validate_task_config(
     subgoal_keys = set(resolver.keys)
     subgoals = config.get("subgoals")
     selected_action_names = {item["action_name"] for item in subgoals}
+    if task_name and (allowed := TASK_ACTIONS.get(task_name.casefold())) is not None:
+        incompatible = selected_action_names - allowed
+        if incompatible:
+            raise ValueError(
+                f"{task_name} action mappings are incompatible: {sorted(incompatible)}; "
+                f"use only {sorted(allowed)}"
+            )
     planning = config.get("planning")
     if not isinstance(planning, Mapping):
         raise ValueError("planning must be an object")
@@ -413,10 +466,13 @@ def validate_task_config(
         raise ValueError("verification must be an object")
     if verification.get("interval_unit") != "frame":
         raise ValueError("verification interval_unit must be frame")
-    if not isinstance(verification.get("k"), int) or verification["k"] < 1:
+    if type(verification.get("k")) is not int or verification["k"] < 1:
         raise ValueError("verification.k must be a positive integer")
-    if not isinstance(verification.get("interval"), int):
-        raise ValueError("verification.interval must be an integer")
+    if type(verification.get("interval")) is not int or verification["interval"] < 1:
+        raise ValueError("verification.interval must be a positive integer")
+    views = verification.get("views", ["overall"])
+    if not isinstance(views, list) or sorted(views, key=str) not in (["overall"], ["overall", "wrist"]):
+        raise ValueError("verification.views must contain overall and optionally wrist")
     prompts = config.get("vlm_prompts")
     if not isinstance(prompts, Mapping) or set(prompts) != {
         "first_planning",
@@ -448,18 +504,9 @@ def validate_task_config(
                     f"{forbidden_term!r}"
                 )
         system_prompt = prompt["system_prompt"]
-        system_prompt_casefold = " ".join(system_prompt.casefold().split())
-        if not re.search(r"(?im)^[ \t]*(?:#{1,6}[ \t]+)?VLM grounding[ \t]*:?[ \t]*$", system_prompt):
-            raise ValueError(f"{name} system prompt must include a VLM grounding heading")
-        if name == "followup_planning":
-            normalized_phrase = " ".join(
-                REQUIRED_FOLLOWUP_STATE_PHRASE.casefold().split()
-            )
-            if normalized_phrase not in system_prompt_casefold:
-                raise ValueError(
-                    "followup_planning system prompt omits the minimal "
-                    "completed-subgoal task_state contract"
-                )
+        if not isinstance(system_prompt, str) or not system_prompt.strip():
+            raise ValueError(f"{name} system_prompt must be non-empty text")
+        # The runtime supplies the grounding section and task_state wording.
         tokens = set(re.findall(r"\b[a-z][a-z0-9_]*\b", system_prompt))
         if tokens & subgoal_keys != subgoal_keys:
             raise ValueError(f"{name} system prompt omits a subgoal key")
@@ -470,6 +517,7 @@ def validate_task_config(
         raise ValueError("keyframes must be a list")
     if bool(keyframes) != ("keyframes" in sources):
         raise ValueError("keyframe policies disagree with planning.information_sources")
+    state_fields: set[str] = set()
     for index, policy in enumerate(keyframes):
         if not isinstance(policy, Mapping):
             raise ValueError(f"keyframes[{index}] must be an object")
@@ -477,12 +525,22 @@ def validate_task_config(
         count = policy.get("frame_count")
         if mode not in {"single", "sequence"}:
             raise ValueError(f"keyframes[{index}] capture_mode is invalid")
-        if not isinstance(count, int) or count < 1:
+        if type(count) is not int or count < 1:
             raise ValueError(f"keyframes[{index}] frame_count is invalid")
         if mode == "single" and count != 1:
             raise ValueError(f"keyframes[{index}] single mode requires one frame")
         if mode == "sequence" and count <= 1:
             raise ValueError(f"keyframes[{index}] sequence requires multiple frames")
+        if mode == "sequence" and (
+            not isinstance(policy.get("stop_when"), str) or not policy["stop_when"].strip()
+        ):
+            raise ValueError(f"keyframes[{index}] sequence requires a stop_when condition")
+        field = policy.get("task_state_field")
+        if not isinstance(field, str) or not re.fullmatch(r"persistent_facts(?:\.[a-z][a-z0-9_]*)+", field):
+            raise ValueError(f"keyframes[{index}] needs a valid persistent_facts.task_state_field")
+        if any(field == other or field.startswith(other + ".") or other.startswith(field + ".") for other in state_fields):
+            raise ValueError(f"keyframes[{index}] task_state_field overlaps another policy: {field!r}")
+        state_fields.add(field)
         if policy.get("interval_unit") != "frame":
             raise ValueError(f"keyframes[{index}] interval_unit must be frame")
         if policy.get("save_description") is not True:
@@ -511,22 +569,15 @@ def validate_task_config(
         }
     if "video_subgoal_list" in sources:
         followup_expected.add("{video_subgoal_list}")
-    actual_first = set(
-        re.findall(r"\{[a-z_]+\}", prompts["first_planning"]["user_prompt_template"])
-    )
-    actual_followup = set(
-        re.findall(
-            r"\{[a-z_]+\}",
-            prompts["followup_planning"]["user_prompt_template"],
-        )
-    )
+    actual_first = _template_fields(prompts["first_planning"]["user_prompt_template"])
+    actual_followup = _template_fields(prompts["followup_planning"]["user_prompt_template"])
     if actual_first != first_expected:
         raise ValueError(
-            f"first_planning placeholders mismatch: {sorted(actual_first)}"
+            f"first_planning placeholders mismatch: {sorted(actual_first or ())}"
         )
     if actual_followup != followup_expected:
         raise ValueError(
-            f"followup_planning placeholders mismatch: {sorted(actual_followup)}"
+            f"followup_planning placeholders mismatch: {sorted(actual_followup or ())}"
         )
     object_roles = config.get("object_roles")
     if not isinstance(object_roles, list) or any(
