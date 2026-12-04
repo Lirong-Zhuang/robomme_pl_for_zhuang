@@ -61,7 +61,7 @@ TASKS='BinFill,PickHighlight,ButtonUnmaskSwap' \
 
 默认启用示例。`USE_TASK_CONFIG_EXAMPLES=false` 或 Python 入口的 `--no-use-task-config-examples` 可运行额外的无示例对照，使用第三个运行名。`run_config.json` 记录有效模式和提示词版本；旧 run 被识别为 `embedded` 或 `disabled`，禁止直接跨模式续跑。独立的 `test_init_planning_vlm.py` 仍保留原来的嵌入式测试路径，批次 1 对照以生产入口为准。
 
-- Init 日志在 `<run_dir>/vlm_logs/<task>_init_planning.json`。每条已解析的请求记录 `round`、`attempt`、模型响应、校验错误、延迟以及服务器返回的 `usage`。按任务对所有轮次及重试求和，分别比较 `prompt_tokens`、`completion_tokens`、总耗时和请求数。`usage` 缺失记为缺测。HTTP 或解析错误可能没有这条请求明细，对这类失败同时看服务日志。
+- Init 日志在 `<run_dir>/vlm_logs/<task>_init_planning.json`。每轮记录 `round`、`attempt`、模型响应、校验错误、延迟以及服务器返回的 `usage`。无法解析的 JSON 也记录在日志里，其 `output` 为 `null`，原文在 `raw_response`，结束原因在 `finish_reason`。`length` 表示服务端因生成上限结束了这次输出。此类失败会在同一轮的 `--planner-attempts` 预算内重试，要求重新输出完整 JSON。它们和正常调用一起计入成本。按任务对所有轮次及重试求和，分别比较 `prompt_tokens`、`completion_tokens`、总耗时和请求数。`usage` 缺失记为缺测。HTTP 错误仍需查看服务日志。
 - 先看配置通过率和所读示例的适配性：目标足够的任务可零读或单选，单帧线索和多时点追踪分别核对，另用一个同时需要演示与关键帧的任务（如 `VideoRepick`）检查模型能按需组合。再比较各任务的闭环成功率，单独报告 `task_goal_only` 和关键帧组。若针对陌生任务测试，勿新增按任务名固定示例的规则。
 
 按需读取 v1 的本地静态对照中，首个 Init 请求的 system + user 文本长度从约 9.4 万字符降至约 4.0 万字符（`BinFill`、`PickHighlight`），`ButtonUnmaskSwap` 从约 11.2 万降至约 4.1 万字符。该结果只计首个请求，不含后续读取及重试，也不等同于总 token 节省量。v2 使用更详尽的索引，以上数字为历史参考。
@@ -84,3 +84,5 @@ PYTHONPATH=src python -m pytest -q \
 ```
 
 按需读取 v2 本地验证共 69 项通过，除上述三个文件外，还检查了 `test_eval_metrics.py` 和 `test_action_catalog.py`。新增回归覆盖 PickXtimes 读取 `task_goal_only` 后复制整个 BinFill 示例，以及只修改备注却保留其 system prompt 的情况。现有测试继续覆盖基线嵌入、首轮无示例正文、按 ID 读取及组合、拒绝无效或重复 ID、直接输出新配置和原有任务内状态行为。批次 1 的 `bash -n scripts/eval_agentic.sh` 已通过，v2 未改启动脚本。需要 GPU 环境才能回答真实模型选择、总 token 收益和闭环成功率问题。
+
+Init 无效 JSON 重试补丁后，同组测试共 70 项通过。另用模拟 vLLM 响应验证了截断后重试成功、达到预算后报错、任务内规划仍沿用原有错误处理。此次补丁没有更改索引、提示词版本或配置 schema。

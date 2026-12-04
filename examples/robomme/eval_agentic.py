@@ -60,6 +60,7 @@ from harness.init_planning import validate_task_config
 from harness.task_memory import SubgoalResolver
 from harness.task_memory import TaskMemory
 from harness.vlm_client import AgenticVLMClient
+from harness.vlm_client import VLMJSONResponseError
 from oracle_plus.action_runtime import OraclePlusPlannerRuntime
 from robomme import robomme_env
 from robomme.env_record_wrapper import BenchmarkEnvBuilder
@@ -941,7 +942,16 @@ def _infer_and_commit(
     while attempt < attempts:
         attempt += 1
         request_messages = [dict(message) for message in messages]
-        if last_error is not None:
+        if isinstance(last_error, VLMJSONResponseError):
+            reason = (
+                "The previous reply hit the output limit. Keep the prompt strings concise while preserving the required fields. "
+                if last_error.finish_reason == "length"
+                else "The previous reply was not valid JSON. Escape quotes and line breaks inside JSON strings. "
+            )
+            request_messages[-1]["content"] += (
+                "\n\n" + reason + "Start over and return one complete JSON object, not a continuation."
+            )
+        elif last_error is not None:
             correction = (
                 "\n\nYour previous JSON was rejected by the trusted harness: "
                 f"{type(last_error).__name__}: {last_error}.\n"
@@ -970,7 +980,27 @@ def _infer_and_commit(
                 raise EpisodeTimeLimitReached(
                     "episode wall-clock limit reached during VLM request"
                 ) from error
-            raise
+            if planning_phase != "init_planning" or not isinstance(error, VLMJSONResponseError):
+                raise
+            if attempt_callback is not None:
+                attempt_callback(
+                    {
+                        "attempt": attempt,
+                        "messages": request_messages,
+                        "images": images,
+                        "output": None,
+                        "raw_response": error.raw_response,
+                        "vlm_latency_ms": error.vlm_latency_ms,
+                        "request_to_json_ms": error.request_to_json_ms,
+                        "finish_reason": error.finish_reason,
+                        "validation_error": f"{type(error).__name__}: {error}",
+                    }
+                )
+            if attempt == attempts:
+                raise
+            last_error = error
+            rejected_output = None
+            continue
         if episode_deadline is not None:
             _remaining_episode_seconds(episode_deadline)
         try:
@@ -1167,6 +1197,7 @@ def _generate_task_config(
                 "vlm_latency_ms": attempt["vlm_latency_ms"],
                 "request_to_json_ms": attempt["request_to_json_ms"],
                 "usage": client.last_usage,
+                "finish_reason": attempt.get("finish_reason"),
                 "validation_error": attempt["validation_error"],
             }
         )

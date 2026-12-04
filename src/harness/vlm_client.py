@@ -15,6 +15,25 @@ from oracle_plus.runtime_metrics import latency_summary
 PLANNING_PHASES = ("init_planning", "in_task_planning", "auxiliary")
 
 
+class VLMJSONResponseError(ValueError):
+    """The server responded, but its assistant content did not form a JSON object."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        raw_response: str,
+        finish_reason: str | None,
+        vlm_latency_ms: float,
+        request_to_json_ms: float,
+    ) -> None:
+        super().__init__(f"{message} (finish_reason={finish_reason!r})")
+        self.raw_response = raw_response
+        self.finish_reason = finish_reason
+        self.vlm_latency_ms = vlm_latency_ms
+        self.request_to_json_ms = request_to_json_ms
+
+
 def _parse_json_object(text: str) -> dict[str, Any]:
     """Parse the first complete JSON object from one model response."""
 
@@ -191,18 +210,32 @@ class AgenticVLMClient:
         if isinstance(usage, dict):
             self.last_usage = dict(usage)
         try:
-            raw_response = response["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as error:
+            choice = response["choices"][0]
+            raw_response = choice["message"].get("content")
+            finish_reason = choice.get("finish_reason")
+        except (AttributeError, KeyError, IndexError, TypeError) as error:
             raise ValueError("vLLM response has no assistant content") from error
+        if raw_response is None:
+            raw_response = ""
         if not isinstance(raw_response, str):
             raise ValueError("vLLM assistant content must be text")
-        value = _parse_json_object(raw_response)
-        request_to_json_ms = (time.perf_counter() - request_started) * 1000
         vlm_latency_ms = (response_received - request_started) * 1000
-        self._vlm_times_ms.append(vlm_latency_ms)
-        self._request_times_ms.append(request_to_json_ms)
-        self._phase_vlm_times_ms[planning_phase].append(vlm_latency_ms)
-        self._phase_request_times_ms[planning_phase].append(request_to_json_ms)
+        try:
+            value = _parse_json_object(raw_response)
+        except ValueError as error:
+            raise VLMJSONResponseError(
+                str(error),
+                raw_response=raw_response,
+                finish_reason=finish_reason if isinstance(finish_reason, str) else None,
+                vlm_latency_ms=vlm_latency_ms,
+                request_to_json_ms=(time.perf_counter() - request_started) * 1000,
+            ) from error
+        finally:
+            request_to_json_ms = (time.perf_counter() - request_started) * 1000
+            self._vlm_times_ms.append(vlm_latency_ms)
+            self._request_times_ms.append(request_to_json_ms)
+            self._phase_vlm_times_ms[planning_phase].append(vlm_latency_ms)
+            self._phase_request_times_ms[planning_phase].append(request_to_json_ms)
         return value, raw_response, vlm_latency_ms, request_to_json_ms
 
     def metrics(self) -> dict[str, Any]:

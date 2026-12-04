@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from harness.vlm_client import AgenticVLMClient
+from harness.vlm_client import VLMJSONResponseError
 from harness.vlm_client import _openai_messages
 from harness.vlm_client import _parse_json_object
 
@@ -115,6 +116,34 @@ class VLMClientMessageTest(unittest.TestCase):
         self.assertEqual(payload["response_format"], {"type": "json_object"})
         self.assertEqual(client.last_usage, {"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14})
         self.assertEqual(client.metrics()["planning_phases"]["init_planning"]["vlm_inference"]["steps"], 1)
+
+    def test_incomplete_json_preserves_server_diagnostics(self) -> None:
+        raw_response = '{"vlm_prompts":{"first_planning":"unterminated'
+        for content in (raw_response, None):
+            with self.subTest(content=content), mock.patch.object(
+                AgenticVLMClient,
+                "_request_json",
+                side_effect=[
+                    {"data": [{"id": "qwen-test"}]},
+                    {
+                        "choices": [{"message": {"content": content}, "finish_reason": "length"}],
+                        "usage": {"prompt_tokens": 9, "completion_tokens": 512},
+                    },
+                ],
+            ):
+                client = AgenticVLMClient(
+                    "127.0.0.1", 8000, model_name="qwen-test", model_path="/models/qwen-test", max_tokens=512
+                )
+                with self.assertRaises(VLMJSONResponseError) as failed:
+                    client.infer_json(
+                        messages=[{"role": "user", "content": "Return JSON."}],
+                        planning_phase="init_planning",
+                    )
+                self.assertEqual(failed.exception.raw_response, content or "")
+                self.assertEqual(failed.exception.finish_reason, "length")
+                self.assertGreaterEqual(failed.exception.request_to_json_ms, failed.exception.vlm_latency_ms)
+                self.assertEqual(client.last_usage, {"prompt_tokens": 9, "completion_tokens": 512})
+                self.assertEqual(client.metrics()["planning_phases"]["init_planning"]["vlm_inference"]["steps"], 1)
 
 
 if __name__ == "__main__":
