@@ -85,7 +85,8 @@ class VLMClientMessageTest(unittest.TestCase):
                 {
                     "choices": [
                         {"message": {"content": '{"status":"completed"}'}}
-                    ]
+                    ],
+                    "usage": {"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14},
                 },
             ],
         ) as request_json:
@@ -112,6 +113,7 @@ class VLMClientMessageTest(unittest.TestCase):
         self.assertEqual(payload["model"], "qwen-test")
         self.assertEqual(payload["max_tokens"], 512)
         self.assertEqual(payload["response_format"], {"type": "json_object"})
+        self.assertEqual(client.last_usage, {"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14})
         self.assertEqual(client.metrics()["planning_phases"]["init_planning"]["vlm_inference"]["steps"], 1)
 
 

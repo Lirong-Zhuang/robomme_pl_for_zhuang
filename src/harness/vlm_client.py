@@ -95,6 +95,7 @@ class AgenticVLMClient:
         self._request_times_ms: list[float] = []
         self._phase_vlm_times_ms = {phase: [] for phase in PLANNING_PHASES}
         self._phase_request_times_ms = {phase: [] for phase in PLANNING_PHASES}
+        self.last_usage: dict[str, Any] | None = None
         models = self._request_json("GET", "/v1/models")
         served_models = {
             item.get("id")
@@ -169,6 +170,7 @@ class AgenticVLMClient:
                 f"planning_phase must be one of {PLANNING_PHASES}, got "
                 f"{planning_phase!r}"
             )
+        self.last_usage = None
         request_started = time.perf_counter()
         response = self._request_json(
             "POST",
@@ -185,6 +187,9 @@ class AgenticVLMClient:
             timeout_seconds=timeout_seconds,
         )
         response_received = time.perf_counter()
+        usage = response.get("usage")
+        if isinstance(usage, dict):
+            self.last_usage = dict(usage)
         try:
             raw_response = response["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as error:

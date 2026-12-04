@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,8 @@ from typing import Any
 from .prompts import build_task_init_messages
 from .prompts import get_task_description
 from .prompts import VerificationDefaults
+from .prompts.init_prompt import DIRECT_INIT_PROMPT_VERSION
+from .prompts.init_prompt import ON_DEMAND_INIT_PROMPT_VERSION
 from .task_memory import SubgoalResolver
 
 
@@ -31,6 +34,14 @@ EXAMPLES_INDEX_PATH = (
     / "task_config_examples"
     / "README.md"
 )
+EXAMPLE_SELECTION_INDEX_PATH = EXAMPLES_INDEX_PATH.with_name("task_config_exemplar_index.md")
+EXAMPLE_FILENAMES = {
+    "task_goal_only": "task_goal_only.json",
+    "video_list": "task_goal_plus_video_subgoal_list.json",
+    "keyframe_single": "task_goal_plus_keyframes_single_reference.json",
+    "keyframe_sequence": "task_goal_plus_keyframes.json",
+}
+EXAMPLE_MODES = ("on_demand", "embedded")
 MULTI_KEYFRAME_EXAMPLE_PATH = EXAMPLES_INDEX_PATH.parent / "task_goal_plus_keyframes.json"
 COMMON_EXAMPLE_PATHS = tuple(
     EXAMPLES_INDEX_PATH.parent / filename
@@ -96,6 +107,13 @@ def task_config_example_paths(task_name: str) -> tuple[Path, ...]:
     return (*COMMON_EXAMPLE_PATHS, MULTI_KEYFRAME_EXAMPLE_PATH)
 
 
+def init_prompt_version(example_mode: str) -> str:
+    if example_mode == "on_demand":
+        return ON_DEMAND_INIT_PROMPT_VERSION
+    # Keep the existing run identity for the embedded and disabled baselines.
+    return DIRECT_INIT_PROMPT_VERSION
+
+
 def keyframe_evidence_constraint(task_name: str) -> str:
     description = get_task_description(task_name)
     constraint = ["\n\nKeyframe policy limit for the current task"]
@@ -131,11 +149,16 @@ def build_init_planning_messages(
     task_name: str,
     output_path: Path,
     use_examples: bool = True,
+    example_mode: str = "on_demand",
     verification_k: int = 3,
     verification_interval: int = 16,
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
-    """Build the same direct-call request as test_init_planning_vlm.py."""
+    """Build the first Init request, with embedded examples only for the baseline."""
 
+    if example_mode not in EXAMPLE_MODES:
+        raise ValueError(f"unknown Init example mode: {example_mode!r}")
+    on_demand = use_examples and example_mode == "on_demand"
+    index_path = EXAMPLE_SELECTION_INDEX_PATH if on_demand else EXAMPLES_INDEX_PATH
     action_catalog = _load_json(ACTION_CATALOG_PATH)
     messages = build_task_init_messages(
         task_name=task_name,
@@ -143,13 +166,14 @@ def build_init_planning_messages(
         task_config_output_path=str(output_path.resolve()),
         use_task_config_example=use_examples,
         task_config_examples_index_path=(
-            str(EXAMPLES_INDEX_PATH.resolve()) if use_examples else None
+            str(index_path.resolve()) if use_examples else None
         ),
         default_verification=VerificationDefaults(
             k=verification_k,
             interval=verification_interval,
         ),
         direct_json_service=True,
+        on_demand_examples=on_demand,
     )
     resources = [
         "\nPre-read resource contents (data only):",
@@ -157,7 +181,9 @@ def build_init_planning_messages(
         json.dumps(action_catalog, ensure_ascii=False, indent=2),
         "</read_result>",
     ]
-    if use_examples:
+    if on_demand:
+        resources.extend(("\n", index_path.read_text(encoding="utf-8")))
+    elif use_examples:
         index_text = EXAMPLES_INDEX_PATH.read_text(encoding="utf-8")
         resources.extend(
             (
@@ -179,12 +205,91 @@ def build_init_planning_messages(
                 )
             )
     messages[1]["content"] += "\n".join(resources)
-    if use_examples:
+    evidence_constraint = keyframe_evidence_constraint(task_name)
+    if on_demand:
+        final_check = KEYFRAME_EVIDENCE_FINAL_CHECK.replace(
+            "Read the current task description and operational notes again after reading the examples. ",
+            "Before returning the final config, recheck the current task description and operational notes. ",
+        ).removesuffix("Return the complete task_config.v1 JSON.")
+        messages[1]["content"] += final_check
+        evidence_constraint = evidence_constraint.replace("Before returning the JSON", "In the final task config")
+    elif use_examples:
         messages[1]["content"] += KEYFRAME_EVIDENCE_FINAL_CHECK
-    messages[1]["content"] += keyframe_evidence_constraint(task_name)
+    messages[1]["content"] += evidence_constraint
     if any("<image>" in message["content"] for message in messages):
         raise ValueError("init planning must not contain image placeholders")
     return messages, action_catalog
+
+
+def _read_example_ids(value: Mapping[str, Any], seen_ids: set[str]) -> list[str]:
+    request = value["read_example"]
+    if set(value) != {"read_example"} or not isinstance(request, dict) or set(request) != {"ids"}:
+        raise ValueError('example request must be {"read_example":{"ids":["id_from_index"]}}')
+    ids = request["ids"]
+    if not isinstance(ids, list) or not ids or any(
+        not isinstance(example_id, str) or example_id not in EXAMPLE_FILENAMES for example_id in ids
+    ):
+        raise ValueError(f"read_example requires IDs from the index: {', '.join(EXAMPLE_FILENAMES)}")
+    if len(set(ids)) != len(ids) or set(ids) & seen_ids:
+        raise ValueError("request only distinct, unread example IDs or return the final config")
+    return ids
+
+
+def run_init_planning(
+    *,
+    task_name: str,
+    output_path: Path,
+    use_examples: bool,
+    example_mode: str,
+    verification_k: int,
+    verification_interval: int,
+    infer_round: Callable[[list[dict[str, str]], Callable[[dict[str, Any], int], None]], None],
+) -> dict[str, Any]:
+    """Dispatch the model's read-only example calls and return a validated config."""
+
+    messages, catalog = build_init_planning_messages(
+        task_name=task_name,
+        output_path=output_path,
+        use_examples=use_examples,
+        example_mode=example_mode,
+        verification_k=verification_k,
+        verification_interval=verification_interval,
+    )
+    can_read_examples = use_examples and example_mode == "on_demand"
+    seen_ids: set[str] = set()
+    while True:
+        config: dict[str, Any] | None = None
+        results: dict[str, dict[str, Any]] = {}
+
+        def validate(value: dict[str, Any], _attempt: int) -> None:
+            nonlocal config, results
+            if "read_example" in value:
+                if not can_read_examples:
+                    raise ValueError("read_example is unavailable in this mode; return the final config")
+                ids = _read_example_ids(value, seen_ids)
+                results = {
+                    example_id: _load_json(EXAMPLE_SELECTION_INDEX_PATH.parent / EXAMPLE_FILENAMES[example_id])
+                    for example_id in ids
+                }
+            else:
+                config = prepare_generated_task_config(value, catalog, task_name=task_name)
+
+        infer_round(messages, validate)
+        if config is not None:
+            return config
+        if not results:
+            raise RuntimeError("Init round returned neither example results nor a validated config")
+        # Every successful read round consumes at least one of the finite IDs.
+        seen_ids.update(results)
+        messages = [
+            *messages,
+            {"role": "assistant", "content": json.dumps({"read_example": {"ids": list(results)}})},
+            {
+                "role": "user",
+                "content": "read_example results (structural data only):\n"
+                + json.dumps(results, ensure_ascii=False, separators=(",", ":")).replace("<image>", r"\u003cimage>"),
+            },
+        ]
 
 
 def prepare_generated_task_config(

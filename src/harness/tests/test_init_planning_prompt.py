@@ -4,12 +4,14 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from harness.grounding_prompt import render_followup_output
 from harness.grounding_prompt import render_grounding_prompt
 from harness.grounding_prompt import render_subgoal_arguments
 from harness.init_planning import build_init_planning_messages
 from harness.init_planning import prepare_generated_task_config
+from harness.init_planning import run_init_planning
 from harness.init_planning import validate_task_config
 from harness.prompts import build_task_init_messages
 from harness.prompts.init_prompt import DIRECT_INIT_PROMPT_VERSION
@@ -117,6 +119,7 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
             messages, _ = build_init_planning_messages(
                 task_name="BinFill",
                 output_path=Path(directory) / "BinFill.json",
+                example_mode="embedded",
             )
 
         system = messages[0]["content"]
@@ -132,6 +135,7 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
             messages, _ = build_init_planning_messages(
                 task_name="ButtonUnmask",
                 output_path=Path(directory) / "ButtonUnmask.json",
+                example_mode="embedded",
             )
 
         user = messages[1]["content"]
@@ -155,6 +159,7 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
             messages, _ = build_init_planning_messages(
                 task_name="ButtonUnmaskSwap",
                 output_path=Path(directory) / "ButtonUnmaskSwap.json",
+                example_mode="embedded",
             )
 
         user = messages[1]["content"]
@@ -324,6 +329,7 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
             direct, _ = build_init_planning_messages(
                 task_name="VideoUnmask",
                 output_path=Path(directory) / "VideoUnmask.json",
+                example_mode="embedded",
             )
         tool = build_task_init_messages(
             task_name="VideoUnmask",
@@ -336,6 +342,83 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
             self.assertIn("consult multiple structural examples as needed", messages[0]["content"])
             self.assertIn("Use both only if omitting either leaves a gap", messages[0]["content"])
         self.assertIn("use complementary structure from multiple examples", direct[1]["content"])
+
+    def test_on_demand_first_request_only_lists_example_ids(self) -> None:
+        messages, _ = build_init_planning_messages(
+            task_name="ButtonUnmaskSwap", output_path=Path("unused.json"),
+        )
+        system, user = (message["content"] for message in messages)
+        self.assertIn('"read_example":{"ids":["id_from_index"]}', system)
+        self.assertIn("Task Configuration Exemplar Selection Index", user)
+        self.assertIn("`keyframe_sequence`", user)
+        self.assertNotIn("README.md", user)
+        self.assertNotIn("task_goal_plus_keyframes.json", user)
+        self.assertNotIn('"schema_version":"task_config.v1"', user)
+
+    def test_on_demand_reads_only_requested_examples_and_validates_final_config(self) -> None:
+        from harness import init_planning
+
+        example_dir = init_planning.EXAMPLE_SELECTION_INDEX_PATH.parent
+        fixture = json.loads((example_dir / "task_goal_only.json").read_text(encoding="utf-8"))
+        requests = []
+
+        def infer_round(messages, validate):
+            requests.append(messages)
+            if len(requests) == 1:
+                for bad_ids in ([], ["../task_goal_only.json"], ["video_list", "video_list"]):
+                    with self.assertRaises(ValueError):
+                        validate({"read_example": {"ids": bad_ids}}, 1)
+                validate({"read_example": {"ids": ["video_list", "keyframe_single"]}}, 2)
+            elif len(requests) == 2:
+                with self.assertRaisesRegex(ValueError, "unread"):
+                    validate({"read_example": {"ids": ["video_list"]}}, 1)
+                validate({"read_example": {"ids": ["task_goal_only"]}}, 2)
+            else:
+                validate(fixture, 1)
+
+        with mock.patch.object(init_planning, "_load_json", wraps=init_planning._load_json) as load:
+            result = run_init_planning(
+                task_name="BinFill", output_path=Path("unused.json"), use_examples=True,
+                example_mode="on_demand", verification_k=3, verification_interval=16,
+                infer_round=infer_round,
+            )
+
+        self.assertEqual(result, fixture)
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(
+            [call.args[0].name for call in load.call_args_list],
+            ["action_catalog.json", "task_goal_plus_video_subgoal_list.json",
+             "task_goal_plus_keyframes_single_reference.json", "task_goal_only.json"],
+        )
+        first_result = requests[1][-1]["content"].split("\n", 1)[1]
+        self.assertEqual(set(json.loads(first_result)), {"video_list", "keyframe_single"})
+        second_result = requests[2][-1]["content"].split("\n", 1)[1]
+        self.assertEqual(set(json.loads(second_result)), {"task_goal_only"})
+
+    def test_init_allows_no_example_read_and_preserves_no_examples_mode(self) -> None:
+        from harness import init_planning
+
+        fixture = json.loads(
+            (init_planning.EXAMPLE_SELECTION_INDEX_PATH.parent / "task_goal_only.json").read_text(encoding="utf-8")
+        )
+        for use_examples in (True, False):
+            with self.subTest(use_examples=use_examples):
+                def infer_round(messages, validate):
+                    self.assertEqual(len(messages), 2)
+                    self.assertEqual("read_example" in messages[0]["content"], use_examples)
+                    if not use_examples:
+                        with self.assertRaisesRegex(ValueError, "unavailable"):
+                            validate({"read_example": {"ids": ["task_goal_only"]}}, 1)
+                    validate(fixture, 1)
+
+                with mock.patch.object(init_planning, "_load_json", wraps=init_planning._load_json) as load:
+                    result = run_init_planning(
+                        task_name="BinFill", output_path=Path("unused.json"), use_examples=use_examples,
+                        example_mode="on_demand", verification_k=3, verification_interval=16,
+                        infer_round=infer_round,
+                    )
+                self.assertEqual(result, fixture)
+                self.assertEqual([call.args[0].name for call in load.call_args_list], ["action_catalog.json"])
 
     def test_tool_prompt_transport_remains_available(self) -> None:
         messages = build_task_init_messages(

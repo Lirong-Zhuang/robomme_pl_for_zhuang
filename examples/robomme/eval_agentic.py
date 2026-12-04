@@ -53,10 +53,10 @@ from harness.grounding_prompt import render_followup_output
 from harness.grounding_prompt import render_grounding_prompt
 from harness.grounding_prompt import render_subgoal_arguments
 from harness.init_planning import ACTION_CATALOG_PATH
-from harness.init_planning import build_init_planning_messages
-from harness.init_planning import prepare_generated_task_config
+from harness.init_planning import EXAMPLE_MODES
+from harness.init_planning import init_prompt_version
+from harness.init_planning import run_init_planning
 from harness.init_planning import validate_task_config
-from harness.prompts.init_prompt import DIRECT_INIT_PROMPT_VERSION
 from harness.task_memory import SubgoalResolver
 from harness.task_memory import TaskMemory
 from harness.vlm_client import AgenticVLMClient
@@ -203,6 +203,12 @@ def parse_args() -> argparse.Namespace:
         "--use-task-config-examples",
         action=argparse.BooleanOptionalAction,
         default=True,
+    )
+    parser.add_argument(
+        "--task-config-example-mode",
+        choices=EXAMPLE_MODES,
+        default="on_demand",
+        help="read examples on model request or embed the original v1 candidate set",
     )
     return parser.parse_args()
 
@@ -1135,54 +1141,59 @@ def _generate_task_config(
     output_path: Path,
     client: AgenticVLMClient,
     use_examples: bool,
+    example_mode: str,
     attempts: int,
     verification_k: int,
     verification_interval: int,
     attempt_log_path: Path,
 ) -> dict[str, Any]:
-    messages, catalog = build_init_planning_messages(
-        task_name=task,
-        output_path=output_path,
-        use_examples=use_examples,
-        verification_k=verification_k,
-        verification_interval=verification_interval,
-    )
-    config: dict[str, Any] | None = None
-
-    def validate(value: dict[str, Any], _attempt: int) -> None:
-        nonlocal config
-        config = prepare_generated_task_config(value, catalog, task_name=task)
-
+    effective_mode = example_mode if use_examples else "disabled"
     attempt_trace: dict[str, Any] = {
         "task": task,
         "planning_phase": "init_planning",
+        "init_prompt_version": init_prompt_version(effective_mode),
+        "example_mode": effective_mode,
         "attempts": [],
     }
+    round_number = 0
 
     def record_attempt(attempt: Mapping[str, Any]) -> None:
         attempt_trace["attempts"].append(
             {
+                "round": round_number,
                 "attempt": attempt["attempt"],
                 "output": attempt["output"],
                 "raw_response": attempt["raw_response"],
                 "vlm_latency_ms": attempt["vlm_latency_ms"],
                 "request_to_json_ms": attempt["request_to_json_ms"],
+                "usage": client.last_usage,
                 "validation_error": attempt["validation_error"],
             }
         )
         _write_json(attempt_log_path, attempt_trace)
 
-    _infer_and_commit(
-        client=client,
-        messages=messages,
-        images=[],
-        attempts=attempts,
-        planning_phase="init_planning",
-        validate_and_commit=validate,
-        attempt_callback=record_attempt,
+    def infer_round(messages: list[dict[str, str]], validate: Any) -> None:
+        nonlocal round_number
+        round_number += 1
+        _infer_and_commit(
+            client=client,
+            messages=messages,
+            images=[],
+            attempts=attempts,
+            planning_phase="init_planning",
+            validate_and_commit=validate,
+            attempt_callback=record_attempt,
+        )
+
+    config = run_init_planning(
+        task_name=task,
+        output_path=output_path,
+        use_examples=use_examples,
+        example_mode=example_mode,
+        verification_k=verification_k,
+        verification_interval=verification_interval,
+        infer_round=infer_round,
     )
-    if config is None:
-        raise AssertionError("init planning returned no validated task config")
     _write_json(output_path, config)
     return config
 
@@ -2033,6 +2044,7 @@ def main() -> None:
     if client.server_metadata.get("protocol") != "agentic_vllm_openai_v1":
         raise RuntimeError(f"wrong VLM protocol: {client.server_metadata}")
     f2g_health = F2GClient(base_url=args.f2g_url).health()
+    example_mode = args.task_config_example_mode if args.use_task_config_examples else "disabled"
     requested_config = {
         "tasks": tasks,
         "episode_ids": episode_ids,
@@ -2044,8 +2056,9 @@ def main() -> None:
         "history_stride": args.history_stride,
         "depth_scale": args.depth_scale,
         "grounding_camera_resolution": args.grounding_camera_resolution,
-        "init_prompt_version": DIRECT_INIT_PROMPT_VERSION,
+        "init_prompt_version": init_prompt_version(example_mode),
         "use_task_config_examples": args.use_task_config_examples,
+        "task_config_example_mode": example_mode,
         "vlm_model_name": client.server_metadata.get("model_name"),
         "vlm_model_path": client.server_metadata.get("model_path"),
         "vlm_max_tokens": client.server_metadata.get("max_tokens"),
@@ -2056,6 +2069,11 @@ def main() -> None:
     if run_config_path.exists() and not args.overwrite:
         existing_config = json.loads(run_config_path.read_text(encoding="utf-8"))
         config_was_migrated = False
+        if "task_config_example_mode" not in existing_config:
+            existing_config["task_config_example_mode"] = (
+                "embedded" if existing_config.get("use_task_config_examples", True) else "disabled"
+            )
+            config_was_migrated = True
         if "max_subgoal_attempts" in existing_config:
             existing_config.pop("max_subgoal_attempts")
             config_was_migrated = True
@@ -2122,6 +2140,7 @@ def main() -> None:
                     output_path=path,
                     client=client,
                     use_examples=args.use_task_config_examples,
+                    example_mode=args.task_config_example_mode,
                     attempts=args.planner_attempts,
                     verification_k=args.history_size,
                     verification_interval=args.history_stride,
@@ -2196,7 +2215,8 @@ def main() -> None:
         "depth_scale": args.depth_scale,
         "grounding_camera_resolution": args.grounding_camera_resolution,
         "vlm_point_coordinate_space": args.vlm_point_coordinate_space,
-        "init_prompt_version": DIRECT_INIT_PROMPT_VERSION,
+        "init_prompt_version": init_prompt_version(example_mode),
+        "task_config_example_mode": example_mode,
     }
     _write_json(run_dir / "summary.json", summary)
     client.close()

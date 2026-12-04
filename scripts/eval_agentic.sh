@@ -20,12 +20,12 @@ cd "$REPO_ROOT"
 # Task goal + single keyframe: PickHighlight, ButtonUnmask,
 # Task goal + keyframes: ButtonUnmaskSwap,
 # Use ALL to run every RoboMME task, or provide a comma-separated subset.
-TASKS="${TASKS:-BinFill, PickXtimes, SwingXtimes}"
+TASKS="${TASKS:-BinFill, PickXtimes, SwingXtimes, PickHighlight, ButtonUnmask, ButtonUnmaskSwap}"
 
 # Exact comma-separated episode IDs override NUM_EPISODES. Leave empty to run
 # episode IDs 0..NUM_EPISODES-1.
 EPISODE_IDS=""
-NUM_EPISODES=50
+NUM_EPISODES=5
 
 # Repeat the same benchmark episode IDs with the same metadata seed/difficulty.
 NUM_REPEATS=1
@@ -47,12 +47,14 @@ DEPTH_SCALE=0.001
 GROUNDING_CAMERA_RESOLUTION="${GROUNDING_CAMERA_RESOLUTION:-768}"
 
 SAVE_DIR="runs/evaluation/agentic_v1"
+# Keep the embedded baseline selectable for controlled comparisons.
+TASK_CONFIG_EXAMPLE_MODE="${TASK_CONFIG_EXAMPLE_MODE:-on_demand}"
 # Used exactly as written; no model-name suffix is added automatically.
-RUN_NAME="${RUN_NAME:-taskgoal_policy_test_2}"
+RUN_NAME="${RUN_NAME:-redundant_test_1_${TASK_CONFIG_EXAMPLE_MODE}}"
 # true deletes this run directory; false resumes non-error episode records and
 # reuses an already generated task config.
 OVERWRITE=false
-USE_TASK_CONFIG_EXAMPLES=true
+USE_TASK_CONFIG_EXAMPLES="${USE_TASK_CONFIG_EXAMPLES:-true}"
 
 # =============================================================================
 # Three-environment/model configuration
@@ -259,6 +261,10 @@ case "$USE_TASK_CONFIG_EXAMPLES" in
     false) examples_arg="--no-use-task-config-examples" ;;
     *) echo "ERROR: USE_TASK_CONFIG_EXAMPLES must be true or false." >&2; exit 1 ;;
 esac
+case "$TASK_CONFIG_EXAMPLE_MODE" in
+    on_demand|embedded) ;;
+    *) echo "ERROR: TASK_CONFIG_EXAMPLE_MODE must be on_demand or embedded." >&2; exit 1 ;;
+esac
 
 # Capture the card state before either process belonging to this evaluation is
 # started. This keeps F2G out of the "other programs before eval" baseline.
@@ -295,6 +301,7 @@ args=(
     --planner-attempts "$PLANNER_ATTEMPTS"
     --save-dir "$SAVE_DIR"
     --run-name "$RUN_NAME"
+    --task-config-example-mode "$TASK_CONFIG_EXAMPLE_MODE"
     "$overwrite_arg"
     "$examples_arg"
 )
