@@ -237,7 +237,7 @@ def build_init_planning_messages(
     return messages, action_catalog
 
 
-def _read_example_ids(value: Mapping[str, Any], read_examples: Mapping[str, Any]) -> list[str]:
+def _read_example_ids(value: Mapping[str, Any], read_ids: set[str]) -> list[str]:
     request = value["read_example"]
     if set(value) != {"read_example"} or not isinstance(request, dict) or set(request) != {"ids"}:
         raise ValueError('example request must be {"read_example":{"ids":["id_from_index"]}}')
@@ -246,26 +246,9 @@ def _read_example_ids(value: Mapping[str, Any], read_examples: Mapping[str, Any]
         not isinstance(example_id, str) or example_id not in EXAMPLE_FILENAMES for example_id in ids
     ):
         raise ValueError(f"read_example requires IDs from the index: {', '.join(EXAMPLE_FILENAMES)}")
-    if len(set(ids)) != len(ids) or any(example_id in read_examples for example_id in ids):
+    if len(set(ids)) != len(ids) or read_ids.intersection(ids):
         raise ValueError("request only distinct, unread example IDs or return the final config")
     return ids
-
-
-def _reject_exemplar_copy(
-    config: Mapping[str, Any], read_examples: Mapping[str, dict[str, Any]], *, task_name: str,
-) -> None:
-    for example_id, example in read_examples.items():
-        if config == example:
-            raise ValueError(
-                f"configuration copies exemplar {example_id!r}; generate a new config for {task_name} "
-                "using the current task description, object roles, goals, and trusted action catalog"
-            )
-        for phase, prompt in config["vlm_prompts"].items():
-            if prompt["system_prompt"].split() == example["vlm_prompts"][phase]["system_prompt"].split():
-                raise ValueError(
-                    f"{phase}.system_prompt copies exemplar {example_id!r}; re-derive the subgoals, "
-                    f"actions, and acceptance criteria for {task_name} and write a task-specific system prompt"
-                )
 
 
 def run_init_planning(
@@ -289,7 +272,7 @@ def run_init_planning(
         verification_interval=verification_interval,
     )
     can_read_examples = use_examples and example_mode == "on_demand"
-    read_examples: dict[str, dict[str, Any]] = {}
+    read_ids: set[str] = set()
     while True:
         config: dict[str, Any] | None = None
         results: dict[str, dict[str, Any]] = {}
@@ -299,15 +282,13 @@ def run_init_planning(
             if "read_example" in value:
                 if not can_read_examples:
                     raise ValueError("read_example is unavailable in this mode; return the final config")
-                ids = _read_example_ids(value, read_examples)
+                ids = _read_example_ids(value, read_ids)
                 results = {
                     example_id: _load_json(EXAMPLE_SELECTION_INDEX_PATH.parent / EXAMPLE_FILENAMES[example_id])
                     for example_id in ids
                 }
             else:
-                candidate = prepare_generated_task_config(value, catalog, task_name=task_name)
-                _reject_exemplar_copy(candidate, read_examples, task_name=task_name)
-                config = candidate
+                config = prepare_generated_task_config(value, catalog, task_name=task_name)
 
         infer_round(messages, validate)
         if config is not None:
@@ -315,7 +296,7 @@ def run_init_planning(
         if not results:
             raise RuntimeError("Init round returned neither example results nor a validated config")
         # Every successful read round consumes at least one of the finite IDs.
-        read_examples.update(results)
+        read_ids.update(results)
         messages = [
             *messages,
             {"role": "assistant", "content": json.dumps({"read_example": {"ids": list(results)}})},

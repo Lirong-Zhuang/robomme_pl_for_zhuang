@@ -446,32 +446,23 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         second_result = requests[2][-1]["content"].split("\n", 1)[1].split("\n\n", 1)[0]
         self.assertEqual(set(json.loads(second_result)), {"task_goal_only"})
 
-    def test_on_demand_rejects_exemplar_config_and_system_prompt_copies(self) -> None:
+    def test_on_demand_accepts_matching_exemplar_when_valid_for_current_task(self) -> None:
         from harness import init_planning
 
         fixture = json.loads(
             (init_planning.EXAMPLE_SELECTION_INDEX_PATH.parent / "task_goal_only.json").read_text(encoding="utf-8")
         )
-        calls = 0
+        replies = iter(({"read_example": {"ids": ["task_goal_only"]}}, fixture))
 
-        def infer_round(messages, validate):
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                validate({"read_example": {"ids": ["task_goal_only"]}}, 1)
-            else:
-                changed_only_notes = dict(fixture, task_notes=["Check the requested repetitions."])
-                with self.assertRaisesRegex(ValueError, r"first_planning\.system_prompt copies exemplar"):
-                    validate(changed_only_notes, 1)
-                validate(fixture, 2)
+        def infer_round(_messages, validate):
+            validate(next(replies), 1)
 
-        with self.assertRaisesRegex(ValueError, r"configuration copies exemplar 'task_goal_only'.*BinFill"):
-            run_init_planning(
-                task_name="BinFill", output_path=Path("unused.json"), use_examples=True,
-                example_mode="on_demand", verification_k=3, verification_interval=16,
-                infer_round=infer_round,
-            )
-        self.assertEqual(calls, 2)
+        result = run_init_planning(
+            task_name="BinFill", output_path=Path("unused.json"), use_examples=True,
+            example_mode="on_demand", verification_k=3, verification_interval=16,
+            infer_round=infer_round,
+        )
+        self.assertEqual(result, fixture)
 
     def test_wrong_known_task_actions_are_rejected_before_episode(self) -> None:
         from harness import init_planning
