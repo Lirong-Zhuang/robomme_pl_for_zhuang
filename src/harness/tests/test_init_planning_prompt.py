@@ -351,6 +351,8 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         self.assertIn('"read_example":{"ids":["id_from_index"]}', system)
         self.assertIn("Task Configuration Exemplar Selection Index", user)
         self.assertIn("`keyframe_sequence`", user)
+        self.assertIn("not a task, action or destination", system)
+        self.assertIn("Apply the pattern to the current task", user)
         self.assertNotIn("README.md", user)
         self.assertNotIn("task_goal_plus_keyframes.json", user)
         self.assertNotIn('"schema_version":"task_config.v1"', user)
@@ -360,6 +362,9 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
 
         example_dir = init_planning.EXAMPLE_SELECTION_INDEX_PATH.parent
         fixture = json.loads((example_dir / "task_goal_only.json").read_text(encoding="utf-8"))
+        generated = json.loads(json.dumps(fixture))
+        for prompt in generated["vlm_prompts"].values():
+            prompt["system_prompt"] += "\nFor the active color, finish its requested count before advancing."
         requests = []
 
         def infer_round(messages, validate):
@@ -374,7 +379,7 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
                     validate({"read_example": {"ids": ["video_list"]}}, 1)
                 validate({"read_example": {"ids": ["task_goal_only"]}}, 2)
             else:
-                validate(fixture, 1)
+                validate(generated, 1)
 
         with mock.patch.object(init_planning, "_load_json", wraps=init_planning._load_json) as load:
             result = run_init_planning(
@@ -383,17 +388,45 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
                 infer_round=infer_round,
             )
 
-        self.assertEqual(result, fixture)
+        self.assertEqual(result, generated)
         self.assertEqual(len(requests), 3)
         self.assertEqual(
             [call.args[0].name for call in load.call_args_list],
             ["action_catalog.json", "task_goal_plus_video_subgoal_list.json",
              "task_goal_plus_keyframes_single_reference.json", "task_goal_only.json"],
         )
-        first_result = requests[1][-1]["content"].split("\n", 1)[1]
+        first_result, first_reminder = requests[1][-1]["content"].split("\n", 1)[1].split("\n\n", 1)
         self.assertEqual(set(json.loads(first_result)), {"video_list", "keyframe_single"})
-        second_result = requests[2][-1]["content"].split("\n", 1)[1]
+        self.assertIn("Check each destination", first_reminder)
+        second_result = requests[2][-1]["content"].split("\n", 1)[1].split("\n\n", 1)[0]
         self.assertEqual(set(json.loads(second_result)), {"task_goal_only"})
+
+    def test_on_demand_rejects_binfill_exemplar_copied_into_pick_xtimes(self) -> None:
+        from harness import init_planning
+
+        fixture = json.loads(
+            (init_planning.EXAMPLE_SELECTION_INDEX_PATH.parent / "task_goal_only.json").read_text(encoding="utf-8")
+        )
+        calls = 0
+
+        def infer_round(messages, validate):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                validate({"read_example": {"ids": ["task_goal_only"]}}, 1)
+            else:
+                changed_only_notes = dict(fixture, task_notes=["Check the requested repetitions."])
+                with self.assertRaisesRegex(ValueError, r"first_planning\.system_prompt copies exemplar"):
+                    validate(changed_only_notes, 1)
+                validate(fixture, 2)
+
+        with self.assertRaisesRegex(ValueError, r"configuration copies exemplar 'task_goal_only'.*PickXtimes"):
+            run_init_planning(
+                task_name="PickXtimes", output_path=Path("unused.json"), use_examples=True,
+                example_mode="on_demand", verification_k=3, verification_interval=16,
+                infer_round=infer_round,
+            )
+        self.assertEqual(calls, 2)
 
     def test_init_allows_no_example_read_and_preserves_no_examples_mode(self) -> None:
         from harness import init_planning

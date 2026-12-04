@@ -2,7 +2,12 @@
 
 - 基线提交 `f7fd775`，原分支 `dev_agentic`，改动分支 `dev_agentic_redundance_optimization`。
 - 设计依据：[Harness v1｜VLM 调用与信息来源](https://app.notion.com/p/42981b39a9e580e99527d1ec17cca03b)。本文只记录该页衍生的冗余优化，不涵盖 v2 迁移。
-- 批次 1 已实现，涉及方案 #1–2。Init 提示词版本 `minimal_task_config_v40_visible_button_press_cycle_on_demand_examples_v1`。部署端消融尚未运行。
+- 批次 1 已实现，涉及方案 #1–2。当前 Init 提示词版本 `minimal_task_config_v40_visible_button_press_cycle_on_demand_examples_v2`。部署端消融尚未运行。
+
+| 按需读取版本 | 变化 |
+| --- | --- |
+| `on_demand_examples_v1`（`da9f062`） | 引入按 ID 读取的渐进式披露。 |
+| `on_demand_examples_v2` | 保留按需读取，扩展证据选择索引。系统提示和每次读取结果均要求按当前任务重推动作、目标、验收和运行时提示。若最终配置与任何已读示例相同，或沿用其任一阶段的完整 system prompt（忽略空白差异），Init 校验拒绝并沿用现有重试。这样能拦住整份复制和只修改备注的情况。动作兼容性及更深的语义错误仍需另行验证。 |
 
 ## 批次 1 的接口和边界
 
@@ -16,7 +21,7 @@ VLM 一轮可以直接返回最终 `task_config.v1`，也可以返回以下 JSON
 
 Harness 只从 `EXAMPLE_FILENAMES` 映射中读取所选 ID，可批量读取，保留读取历史供下一轮使用。这是复用现有 JSON 模式的 Harness 内部工具协议，无需配置 vLLM 的原生工具解析器。它只接受已知且未读过的 ID，拒绝路径、重复读取及混合最终配置与读取请求。模型可根据看到的资料追加读取；允许的 ID 数量限制了成功读取轮次。每轮沿用现有 JSON 校验重试预算，最终通过 v1 校验后才写入任务配置。
 
-索引与映射按**证据类型**组织，禁止新增 `task_name → example` 表。当前四个可读模式为 `task_goal_only`、`video_list`、`keyframe_single`、`keyframe_sequence`。维护示例库时同时更新短索引和 `EXAMPLE_FILENAMES`，并确认正式示例 JSON 中仍保留任务特有的结构信息。批次 1 未缩写所选 JSON 正文；使用 `embedded` 时仍复用基线的全 README 和自动嵌入候选集。
+索引与映射按**证据类型**组织，禁止新增 `task_name → example` 表。当前四个可读模式为 `task_goal_only`、`video_list`、`keyframe_single`、`keyframe_sequence`。索引应保留足够详尽的证据判断和举一反三指引，同时避免内嵌示例 JSON。维护示例库时同时更新索引和 `EXAMPLE_FILENAMES`，并确认正式示例 JSON 中仍保留任务特有的结构信息。批次 1 未缩写所选 JSON 正文；使用 `embedded` 时仍复用基线的全 README 和自动嵌入候选集。
 
 TaskConfig schema、first/follow-up 的输入输出、观测路径、历史图像、验收状态和计划转移均沿用 v1。**方案 #4 暂缓**：保持 `subgoal_sequence`、`plan.sequence`、`current_subgoal_sequence`、`video_subgoal_list` 以及 `grasp_reference` 的当前行为。
 
@@ -50,7 +55,7 @@ TASKS='BinFill,PickHighlight,ButtonUnmaskSwap' \
   bash scripts/eval_agentic.sh
 
 TASKS='BinFill,PickHighlight,ButtonUnmaskSwap' \
-  TASK_CONFIG_EXAMPLE_MODE=on_demand RUN_NAME=redundancy_b1_on_demand \
+  TASK_CONFIG_EXAMPLE_MODE=on_demand RUN_NAME=redundancy_b1_on_demand_v2 \
   bash scripts/eval_agentic.sh
 ```
 
@@ -59,7 +64,7 @@ TASKS='BinFill,PickHighlight,ButtonUnmaskSwap' \
 - Init 日志在 `<run_dir>/vlm_logs/<task>_init_planning.json`。每条已解析的请求记录 `round`、`attempt`、模型响应、校验错误、延迟以及服务器返回的 `usage`。按任务对所有轮次及重试求和，分别比较 `prompt_tokens`、`completion_tokens`、总耗时和请求数。`usage` 缺失记为缺测。HTTP 或解析错误可能没有这条请求明细，对这类失败同时看服务日志。
 - 先看配置通过率和所读示例的适配性：目标足够的任务可零读或单选，单帧线索和多时点追踪分别核对，另用一个同时需要演示与关键帧的任务（如 `VideoRepick`）检查模型能按需组合。再比较各任务的闭环成功率，单独报告 `task_goal_only` 和关键帧组。若针对陌生任务测试，勿新增按任务名固定示例的规则。
 
-本地静态对照中，首个 Init 请求的 system + user 文本长度从约 9.4 万字符降至约 4.0 万字符（`BinFill`、`PickHighlight`），`ButtonUnmaskSwap` 从约 11.2 万降至约 4.1 万字符。该结果只计首个请求，不含后续读取及重试，也不等同于总 token 节省量。
+按需读取 v1 的本地静态对照中，首个 Init 请求的 system + user 文本长度从约 9.4 万字符降至约 4.0 万字符（`BinFill`、`PickHighlight`），`ButtonUnmaskSwap` 从约 11.2 万降至约 4.1 万字符。该结果只计首个请求，不含后续读取及重试，也不等同于总 token 节省量。v2 使用更详尽的索引，以上数字为历史参考。
 
 ### 后续批次
 
@@ -78,4 +83,4 @@ PYTHONPATH=src python -m pytest -q \
   src/harness/tests/test_task_memory.py
 ```
 
-本批本地验证共 68 项通过，除上述三个文件外，还检查了 `test_eval_metrics.py` 和 `test_action_catalog.py`。测试覆盖基线嵌入行为、首轮无示例正文、按 ID 读取及组合、拒绝无效或重复 ID、直接生成最终配置和原有任务内状态行为。`bash -n scripts/eval_agentic.sh` 也已通过。需要 GPU 环境才能回答真实模型选择、总 token 收益和闭环成功率问题。
+按需读取 v2 本地验证共 69 项通过，除上述三个文件外，还检查了 `test_eval_metrics.py` 和 `test_action_catalog.py`。新增回归覆盖 PickXtimes 读取 `task_goal_only` 后复制整个 BinFill 示例，以及只修改备注却保留其 system prompt 的情况。现有测试继续覆盖基线嵌入、首轮无示例正文、按 ID 读取及组合、拒绝无效或重复 ID、直接输出新配置和原有任务内状态行为。批次 1 的 `bash -n scripts/eval_agentic.sh` 已通过，v2 未改启动脚本。需要 GPU 环境才能回答真实模型选择、总 token 收益和闭环成功率问题。
