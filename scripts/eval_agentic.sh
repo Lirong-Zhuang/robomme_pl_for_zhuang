@@ -20,12 +20,12 @@ cd "$REPO_ROOT"
 # Task goal + single keyframe: PickHighlight, ButtonUnmask,
 # Task goal + keyframes: ButtonUnmaskSwap,
 # Use ALL to run every RoboMME task, or provide a comma-separated subset.
-TASKS="${TASKS:-BinFill, PickXtimes, SwingXtimes, PickHighlight, ButtonUnmask, ButtonUnmaskSwap}"
+TASKS="${TASKS:-BinFill, PickXtimes, SwingXtimes}"
 
 # Exact comma-separated episode IDs override NUM_EPISODES. Leave empty to run
 # episode IDs 0..NUM_EPISODES-1.
 EPISODE_IDS=""
-NUM_EPISODES=5
+NUM_EPISODES=50
 
 # Repeat the same benchmark episode IDs with the same metadata seed/difficulty.
 NUM_REPEATS=1
@@ -50,7 +50,7 @@ SAVE_DIR="runs/evaluation/agentic_v1"
 # Keep the embedded baseline selectable for controlled comparisons.
 TASK_CONFIG_EXAMPLE_MODE="${TASK_CONFIG_EXAMPLE_MODE:-on_demand}"
 # Used exactly as written; no model-name suffix is added automatically.
-RUN_NAME="${RUN_NAME:-redundant_test_1_${TASK_CONFIG_EXAMPLE_MODE}}"
+RUN_NAME="${RUN_NAME:-redundant_test_9_${TASK_CONFIG_EXAMPLE_MODE}}"
 # true deletes this run directory; false resumes non-error episode records and
 # reuses an already generated task config.
 OVERWRITE=false

@@ -21,7 +21,7 @@ from .task_description import get_task_description
 
 
 TASK_CONFIG_SCHEMA_VERSION = "task_config.v1"
-INIT_PROMPT_VERSION = "minimal_task_config_v40_visible_button_press_cycle"
+INIT_PROMPT_VERSION = "minimal_task_config_v42_repetition_ordinals"
 DIRECT_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_direct_json_v1"
 ON_DEMAND_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_on_demand_examples_v3"
 
@@ -434,9 +434,11 @@ Runtime-placeholder contract (an exact source-dependent API):
   task-specific subgoals, actions, arguments, ordering, acceptance criteria, object
   roles, keyframe events, notes, or prompt wording into the current task. Derive
   every task-specific field from the current task inputs.
-- For explicitly repeated steps, add {{ordinal}} to the reusable subgoal template
-  and use arguments.ordinal ("first", "second", etc.) in both runtime prompts.
-  Give every step in the same repetition the same ordinal; keep subgoal keys fixed.
+- Every step inside an explicit repetition must use "for the {{ordinal}} time"
+  in its template and arguments.ordinal in both runtime prompts. Share one ordinal
+  per iteration; omit cycle ordinals from one-time steps. Use object ordinals only
+  for distinct objects. Keep subgoal keys fixed. Render iteration two to check that
+  every repeated step carries "second".
 - In both runtime system prompts, require every subgoal_key to be copied exactly
   from the listed key set; arguments must never be appended to a key. For every
   subgoal, include one compact phase-appropriate JSON example: subgoal_key,
