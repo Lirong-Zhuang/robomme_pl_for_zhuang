@@ -660,32 +660,48 @@ def _save_observation_window(
     return result
 
 
-def _collect_images(value: Any) -> list[str]:
-    paths: list[str] = []
-    if isinstance(value, Mapping):
-        if value.get("image") == "<image>":
-            image_path = value.get("image_path")
-            if not isinstance(image_path, str):
-                raise ValueError("an <image> object is missing image_path")
-            paths.append(image_path)
-        for key, child in value.items():
-            if key not in {"image", "image_path"}:
-                paths.extend(_collect_images(child))
-    elif isinstance(value, (list, tuple)):
-        for child in value:
-            paths.extend(_collect_images(child))
-    return paths
-
-
 def _render_value(value: Any) -> str:
     if isinstance(value, str):
         return value
     return json.dumps(_jsonable(value), ensure_ascii=False, indent=2)
 
 
+def _render_image_input(value: Any, *, run_dir: Path) -> tuple[str, list[str]]:
+    """Render run-relative image paths and resolve the ordered attachments for vLLM."""
+    if isinstance(value, str):
+        return value, []
+
+    rendered = _jsonable(value)
+    relative_paths: list[str] = []
+
+    def shorten_paths(item: Any) -> None:
+        if isinstance(item, dict):
+            if item.get("image") == "<image>":
+                image_path = item.get("image_path")
+                if not isinstance(image_path, str):
+                    raise ValueError("an <image> object is missing image_path")
+                absolute_path = (run_dir / Path(image_path).expanduser()).resolve()
+                relative_path = os.path.relpath(absolute_path, run_dir)
+                item["image_path"] = relative_path
+                relative_paths.append(relative_path)
+            for key, child in item.items():
+                if key not in {"image", "image_path"}:
+                    shorten_paths(child)
+        elif isinstance(item, list):
+            for child in item:
+                shorten_paths(child)
+
+    shorten_paths(rendered)
+    return (
+        json.dumps(rendered, ensure_ascii=False, indent=2),
+        [str(run_dir / path) for path in relative_paths],
+    )
+
+
 def _build_planner_messages(
     task_config: Mapping[str, Any],
     *,
+    run_dir: Path,
     prompt_name: str,
     inputs: Mapping[str, Any],
     point_coordinate_space: str,
@@ -703,14 +719,12 @@ def _build_planner_messages(
             continue
         if field_name not in inputs:
             raise ValueError(f"planner input is missing {field_name!r}")
-        rendered[field_name] = _render_value(inputs[field_name])
-        image_paths.extend(_collect_images(inputs[field_name]))
+        rendered[field_name], paths = _render_image_input(inputs[field_name], run_dir=run_dir)
+        image_paths.extend(paths)
         if field_name == "saved_keyframe" and retained_keyframes:
-            rendered[field_name] += (
-                "\n\nSaved evidence from other keyframe policies\n"
-                + _render_value(retained_keyframes)
-            )
-            image_paths.extend(_collect_images(retained_keyframes))
+            evidence, paths = _render_image_input(retained_keyframes, run_dir=run_dir)
+            rendered[field_name] += "\n\nSaved evidence from other keyframe policies\n" + evidence
+            image_paths.extend(paths)
     user_prompt = template.format_map(rendered)
     placeholder_count = user_prompt.count("<image>")
     if placeholder_count != len(image_paths):
@@ -866,6 +880,8 @@ def _grasp_repair(
     coordinate_space: str,
     episode_deadline: float,
     record_attempt: Any,
+    *,
+    run_dir: Path,
 ) -> Any:
     used = False
 
@@ -882,6 +898,7 @@ def _grasp_repair(
             )
             if key in inputs
         }
+        rendered_context, images = _render_image_input(context, run_dir=run_dir)
         messages = [
             {"role": "system", "content": (
                 "Locate the specified grasp. Return flat JSON with exactly point_xy and color_hint. "
@@ -889,10 +906,9 @@ def _grasp_repair(
                 'If unclear, return {"point_xy":null,"color_hint":null}.'
             )},
             {"role": "user", "content": (
-                f"Grasp: {output['next_subgoal']}\n{grasp_requirements(contract)}\n{_render_value(context)}"
+                f"Grasp: {output['next_subgoal']}\n{grasp_requirements(contract)}\n{rendered_context}"
             )},
         ]
-        images = _collect_images(context)
         reply, raw, latency, request_latency = client.infer_json(
             messages=messages, images=images, planning_phase="in_task_planning",
             timeout_seconds=_remaining_episode_seconds(episode_deadline),
@@ -1139,6 +1155,7 @@ def _write_information_source_artifacts(
 def _describe_keyframe(
     *,
     client: AgenticVLMClient,
+    run_dir: Path,
     policy: Mapping[str, Any],
     observation: Mapping[str, Any],
     attempts: int,
@@ -1146,6 +1163,7 @@ def _describe_keyframe(
     attempt_callback: Any | None = None,
 ) -> str:
     instruction = policy.get("description_instruction")
+    rendered_observation, images = _render_image_input(observation, run_dir=run_dir)
     messages = [
         {
             "role": "system",
@@ -1160,11 +1178,10 @@ def _describe_keyframe(
             "content": (
                 f"Evidence instruction: {instruction}\n\n"
                 "Observation:\n"
-                f"{_render_value(observation)}"
+                f"{rendered_observation}"
             ),
         },
     ]
-    images = _collect_images(observation)
     description: str | None = None
 
     def validate(output: dict[str, Any], _attempt: int) -> None:
@@ -1564,6 +1581,7 @@ def run_episode(
         )
         messages, images = _build_planner_messages(
             task_config,
+            run_dir=run_dir,
             prompt_name="first_planning",
             inputs=first_inputs,
             point_coordinate_space=args.vlm_point_coordinate_space,
@@ -1608,6 +1626,7 @@ def run_episode(
 
         repair_first_grasp = _grasp_repair(
             client, first_inputs, args.vlm_point_coordinate_space, episode_deadline, record_first_attempt,
+            run_dir=run_dir,
         )
         first_output, raw, latency, request_latency = _infer_and_commit(
             client=client,
@@ -1646,6 +1665,7 @@ def run_episode(
 
                 description = _describe_keyframe(
                     client=client,
+                    run_dir=run_dir,
                     policy=memory.keyframe_policies[policy_index],
                     observation=selected,
                     attempts=args.planner_attempts,
@@ -1871,6 +1891,7 @@ def run_episode(
             )
             messages, images = _build_planner_messages(
                 task_config,
+                run_dir=run_dir,
                 prompt_name="followup_planning",
                 inputs=follow_inputs,
                 point_coordinate_space=args.vlm_point_coordinate_space,
@@ -1923,6 +1944,7 @@ def run_episode(
 
             repair_followup_grasp = _grasp_repair(
                 client, follow_inputs, args.vlm_point_coordinate_space, episode_deadline, record_followup_attempt,
+                run_dir=run_dir,
             )
             output, raw, latency, request_latency = _infer_and_commit(
                 client=client,

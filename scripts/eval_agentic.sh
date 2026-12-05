@@ -50,7 +50,7 @@ SAVE_DIR="runs/evaluation/agentic_v1"
 # Keep the embedded baseline selectable for controlled comparisons.
 TASK_CONFIG_EXAMPLE_MODE="${TASK_CONFIG_EXAMPLE_MODE:-on_demand}"
 # Used exactly as written; no model-name suffix is added automatically.
-RUN_NAME="${RUN_NAME:-redundant_test_9_${TASK_CONFIG_EXAMPLE_MODE}}"
+RUN_NAME="${RUN_NAME:-redundant_test_10_${TASK_CONFIG_EXAMPLE_MODE}}"
 # true deletes this run directory; false resumes non-error episode records and
 # reuses an already generated task config.
 OVERWRITE=false
