@@ -30,8 +30,8 @@ ON_DEMAND_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_on_demand_examples_v3"
 class VerificationDefaults:
     """Default temporal and visual evidence supplied to the verifier.
 
-    ``k`` counts recent sampled timepoints and excludes the observation captured
-    when the subgoal first became active. Every sampled timepoint contains all
+    ``k`` includes the final observation and up to k - 1 earlier process frames.
+    The pre-action baseline is separate. Every sampled timepoint contains all
     entries in ``views``. ``interval`` is the distance between adjacent sampled
     timepoints in ``interval_unit``.
     """
@@ -256,9 +256,8 @@ task_goal and you have no episode observation. Never pretend that you do.
 {resource_instructions}
 
 Meaning of verification parameters:
-- k is the number of recent sampled timepoints in the verification window. The
-  fixed observation captured when the subgoal became active is a separate baseline
-  and is not counted in k.
+- k includes the final current_observation and up to k - 1 earlier process
+  timepoints in recent_observations. The pre-action baseline is outside k.
 - views lists the camera views present at every sampled timepoint.
 - interval is the gap between adjacent sampled timepoints, expressed in
   interval_unit.

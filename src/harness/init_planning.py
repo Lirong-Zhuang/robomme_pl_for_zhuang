@@ -469,13 +469,31 @@ def validate_task_config(
         raise ValueError("verification must be an object")
     if verification.get("interval_unit") != "frame":
         raise ValueError("verification interval_unit must be frame")
-    if type(verification.get("k")) is not int or verification["k"] < 1:
-        raise ValueError("verification.k must be a positive integer")
     if type(verification.get("interval")) is not int or verification["interval"] < 1:
         raise ValueError("verification.interval must be a positive integer")
     views = verification.get("views", ["overall"])
-    if not isinstance(views, list) or sorted(views, key=str) not in (["overall"], ["overall", "wrist"]):
-        raise ValueError("verification.views must contain overall and optionally wrist")
+    if "k_overall" in verification or "k_wrist" in verification:
+        cameras = ("overall", "wrist")
+        limits = {view: verification.get(f"k_{view}") for view in cameras}
+        if any(type(k) is not int or k < 0 for k in limits.values()):
+            raise ValueError("per-camera k values must be non-negative integers")
+        for view in cameras:
+            flag = verification.get(f"init_{view}")
+            if type(flag) is not int or flag not in (0, 1):
+                raise ValueError(f"verification.init_{view} must be 0 or 1")
+        if (
+            type(verification.get("k")) is not int
+            or verification["k"] != max(limits.values())
+            or verification.get("k_includes_current") is not True
+            or verification.get("separate_grasp_grounding") is not (limits["overall"] == 0)
+            or views != [view for view in cameras if limits[view] > 0]
+        ):
+            raise ValueError("verification window or grounding disagrees with per-camera k")
+    else:
+        if type(verification.get("k")) is not int or verification["k"] < 1:
+            raise ValueError("verification.k must be a positive integer")
+        if not isinstance(views, list) or sorted(views, key=str) not in (["overall"], ["overall", "wrist"]):
+            raise ValueError("verification.views must contain overall and optionally wrist")
     prompts = config.get("vlm_prompts")
     if not isinstance(prompts, Mapping) or set(prompts) != {
         "first_planning",

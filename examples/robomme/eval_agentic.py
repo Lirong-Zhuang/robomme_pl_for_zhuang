@@ -197,6 +197,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--history-size", type=int, default=3)
     parser.add_argument("--history-stride", type=int, default=16)
     parser.add_argument("--max-initial-observations", type=int, default=16)
+    parser.add_argument("--view-sweep", type=_safe_name, help="Experiment directory under --save-dir")
+    parser.add_argument("--k-overall", type=int, help="Overall window size including current, excluding start")
+    parser.add_argument("--k-wrist", type=int, help="Wrist window size including current, excluding start")
+    parser.add_argument("--init-overall", type=int, choices=(0, 1))
+    parser.add_argument("--init-wrist", type=int, choices=(0, 1))
     parser.add_argument("--planner-attempts", type=int, default=3)
     parser.add_argument("--save-dir", type=Path, default=Path("runs/evaluation/agentic"))
     parser.add_argument("--run-name", type=_safe_name, default="agentic.1")
@@ -214,7 +219,67 @@ def parse_args() -> argparse.Namespace:
         default="on_demand",
         help="read examples on model request or embed the original v1 candidate set",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    budget = (args.k_overall, args.k_wrist, args.init_overall, args.init_wrist)
+    if args.view_sweep or any(value is not None for value in budget):
+        if not args.view_sweep or any(value is None or value < 0 for value in budget):
+            parser.error("--view-sweep requires all four non-negative camera parameters")
+        args.run_name = args.run_name.lower()
+    return args
+
+
+def _sweep_verification(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "k": max(args.k_overall, args.k_wrist),
+        "k_includes_current": True,
+        "views": [view for view in ("overall", "wrist") if getattr(args, f"k_{view}") > 0],
+        "separate_grasp_grounding": args.k_overall == 0,
+        "interval": args.history_stride,
+        "interval_unit": "frame",
+        "k_overall": args.k_overall,
+        "k_wrist": args.k_wrist,
+        "init_overall": args.init_overall,
+        "init_wrist": args.init_wrist,
+        "selection_reason": (
+            "Fixed experiment. Per-camera k includes the current observation and up to k - 1 "
+            "earlier process frames. A zero disables both for that camera. "
+            "The init flags select separate pre-action views outside k. "
+            "Short actions may supply fewer frames. Use only the evidence actually supplied."
+        ),
+    }
+
+
+def _record_view_plan(directory: Path, group: str, config: Mapping[str, Any]) -> None:
+    """List all selected groups on the first launch, preserving earlier subsets on resume."""
+    path = directory / "experiment_config.json"
+    fields = ("k_overall", "k_wrist", "init_overall", "init_wrist")
+    current = {key: config["verification"][key] for key in fields}
+    groups = {}
+    for row in os.environ.get("VIEW_PLAN", "").splitlines():
+        name, *values = row.split()
+        groups[name] = dict(zip(fields, map(int, values), strict=True))
+    if groups and groups.get(group) != current:
+        raise ValueError(f"{group} parameters disagree with the experiment plan")
+    groups[group] = current
+    settings = {
+        "experiment": config["view_sweep"],
+        "tasks": config["tasks"],
+        "episode_ids": config["episode_ids"],
+        "num_repeats": config["num_repeats"],
+        "model": config["vlm_model_name"],
+        "history_stride": config["history_stride"],
+        "k_includes_current": config["verification"]["k_includes_current"],
+        "first_planning_views": ["overall", "wrist"],
+        "zero_k_disables_current": True,
+        "max_initial_observations": config["max_initial_observations"],
+    }
+    if path.exists():
+        previous = json.loads(path.read_text(encoding="utf-8"))
+        saved = previous.pop("groups")
+        if previous != settings or any(saved[key] != groups[key] for key in saved.keys() & groups.keys()):
+            raise RuntimeError("resume configuration differs from experiment_config.json; change EXPERIMENT")
+        groups = {**saved, **groups}
+    _write_json(path, {**settings, "groups": groups})
 
 
 def _make_env_with_grounding_camera(
@@ -403,7 +468,7 @@ def _append_vlm_developer_call(
             **first_call_config,
             "frames": {
                 "current_simulator_frame": simulator_frame,
-                "observation_ids": _observation_ids(planner_inputs),
+                "observation_ids": _observation_ids(attempt.get("image_inputs", planner_inputs)),
             },
             "prompt": _jsonable(attempt.get("messages", [])),
             "images": _jsonable(attempt.get("images", [])),
@@ -611,25 +676,22 @@ def _save_observation(
     observation_id: str,
     pair: tuple[np.ndarray, np.ndarray],
     include_wrist: bool,
+    include_overall: bool = True,
 ) -> dict[str, Any]:
     directory.mkdir(parents=True, exist_ok=True)
-    overall_path = (directory / f"{observation_id}_overall.png").resolve()
-    iio.imwrite(overall_path, pair[0])
-    result: dict[str, Any] = {
-        "observation_id": observation_id,
-        "overall": {
+    result: dict[str, Any] = {"observation_id": observation_id}
+    for view, enabled, frame in (
+        ("overall", include_overall, pair[0]),
+        ("wrist", include_wrist, pair[1]),
+    ):
+        if not enabled:
+            continue
+        path = (directory / f"{observation_id}_{view}.png").resolve()
+        iio.imwrite(path, frame)
+        result[view] = {
             "image": "<image>",
-            "image_path": str(overall_path),
-            "image_ref": observation_id,
-        },
-    }
-    if include_wrist:
-        wrist_path = (directory / f"{observation_id}_wrist.png").resolve()
-        iio.imwrite(wrist_path, pair[1])
-        result["wrist"] = {
-            "image": "<image>",
-            "image_path": str(wrist_path),
-            "image_ref": f"{observation_id}_wrist",
+            "image_path": str(path),
+            "image_ref": observation_id if view == "overall" else f"{observation_id}_wrist",
         }
     return result
 
@@ -658,6 +720,71 @@ def _save_observation_window(
             )
         )
     return result
+
+
+def _save_sweep_observations(
+    directory: Path,
+    verification: Mapping[str, Any],
+    start: tuple[np.ndarray, np.ndarray],
+    samples: list[tuple[np.ndarray, np.ndarray]],
+    final: tuple[np.ndarray, np.ndarray],
+    steps: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Keep the most recent stride-aligned samples independently for each view."""
+    starts = []
+    if verification["init_overall"] or verification["init_wrist"]:
+        starts.append(_save_observation(
+            directory, observation_id="subgoal_start_front" if verification["init_overall"] else "subgoal_start",
+            pair=start, include_overall=bool(verification["init_overall"]),
+            include_wrist=bool(verification["init_wrist"]),
+        ))
+    # The last callback is also the outcome when action length is a multiple of stride.
+    stride = verification["interval"]
+    if steps % stride == 0:
+        samples = samples[:-1]
+    # Reserve one slot per camera for current, passed separately to the planner.
+    limit = max(0, verification["k"] - 1)
+    samples = samples[-limit:] if limit else []
+    recent = []
+    for index, pair in enumerate(samples):
+        rank = len(samples) - index
+        overall = rank < verification["k_overall"]
+        item = _save_observation(
+            directory, observation_id=f"recent_{index}_front" if overall else f"recent_{index}",
+            pair=pair, include_overall=overall, include_wrist=rank < verification["k_wrist"],
+        )
+        item["action_step"] = ((steps - 1) // stride - rank + 1) * stride
+        recent.append(item)
+    current = {}
+    if verification["views"]:
+        overall = "overall" in verification["views"]
+        current = _save_observation(
+            directory, observation_id="current_front" if overall else "current",
+            pair=final, include_overall=overall, include_wrist="wrist" in verification["views"],
+        )
+    return starts, recent, current
+
+
+def _check_sweep_images(
+    images: list[str], inputs: Mapping[str, Any], steps: int,
+) -> dict[str, int]:
+    """Audit the actual planner attachments. Saved memory images have separate paths."""
+    config = inputs["verification_parameters"]
+    available = max(0, steps - 1) // config["interval"]
+    actual = {}
+    for view in ("overall", "wrist"):
+        k = config[f"k_{view}"]
+        for prefix, observations, expected in (
+            ("init", inputs["subgoal_start_observations"], config[f"init_{view}"]),
+            ("sliding", inputs["recent_observations"], min(max(k - 1, 0), available)),
+            ("current", [inputs["current_observation"]], int(k > 0)),
+        ):
+            paths = [item[view]["image_path"] for item in observations if view in item]
+            if len(paths) != expected or any(images.count(path) != 1 for path in paths):
+                raise RuntimeError(f"VLM attachment mismatch for {prefix}_{view}, expected {expected}")
+            actual[f"{prefix}_{view}"] = len(paths)
+        actual[f"k_{view}"] = actual[f"sliding_{view}"] + actual[f"current_{view}"]
+    return actual
 
 
 def _render_value(value: Any) -> str:
@@ -732,10 +859,20 @@ def _build_planner_messages(
             f"planner prompt has {placeholder_count} image placeholders but "
             f"{len(image_paths)} paths"
         )
-    system_prompt = render_grounding_prompt(
-        prompt["system_prompt"], task_config["subgoals"], contracts.contract, point_coordinate_space
-    )
     first_plan = prompt_name == "first_planning"
+    separate_grasp = not first_plan and task_config["verification"].get("separate_grasp_grounding", False)
+    system_prompt = render_grounding_prompt(
+        prompt["system_prompt"], [] if separate_grasp else task_config["subgoals"],
+        contracts.contract, point_coordinate_space,
+    )
+    if not first_plan and "k_overall" in task_config["verification"]:
+        system_prompt += (
+            "\n\nObservation availability overrides generic camera requirements. "
+            "Pre-action, process and current views may each be missing. "
+            "Use the supplied evidence only. Never infer a missing view or transition."
+        )
+        if "keyframe_policy" in inputs:
+            system_prompt += " Only observations containing overall are eligible for keyframe_save."
     if not first_plan and REQUIRED_FOLLOWUP_STATE_PHRASE not in " ".join(system_prompt.casefold().split()):
         system_prompt += "\n\n" + REQUIRED_FOLLOWUP_STATE_PHRASE.capitalize()
     system_prompt += "\n\n" + render_subgoal_arguments(resolver, first_plan=first_plan)
@@ -760,6 +897,11 @@ def _build_planner_messages(
         system_prompt += "\n\n" + render_followup_output(
             task_config["subgoals"], contracts.contract, uses_keyframes=bool(task_config.get("keyframes")),
         )
+        if separate_grasp:
+            system_prompt += (
+                "\n\nNo current_front is supplied for this decision. A separate call will locate any grasp. "
+                'For every selected action return grounding={"status":"not_required","image_ref":null,"targets":{}}.'
+            )
     return (
         [
             {"role": "system", "content": system_prompt},
@@ -788,6 +930,7 @@ def _observation_path_map(values: list[dict[str, Any]]) -> dict[str, str]:
     return {
         item["observation_id"]: item["overall"]["image_path"]
         for item in values
+        if "overall" in item
     }
 
 
@@ -836,6 +979,7 @@ def _validate_next_grounding(
     image_shape: tuple[int, int],
     point_coordinate_space: str,
     repair: Any | None = None,
+    separate_grasp: Any | None = None,
 ) -> None:
     key = output.get("next_subgoal_key")
     if key == "STOP":
@@ -865,6 +1009,15 @@ def _validate_next_grounding(
             raise ValueError("grounding.image_ref must be current_front")
         return grounding
 
+    if separate_grasp is not None:
+        # Never accept a guessed point from a request that could not see current_front.
+        contract = contracts.contract(resolved.action_name)
+        if contract["mode"] == "vlm_points":
+            output["grounding"] = separate_grasp(output, contract, validate)
+        else:
+            output["grounding"] = validate({"status": "not_required", "image_ref": None, "targets": {}})
+        return
+
     try:
         output["grounding"] = validate(output.get("grounding"))
     except (TypeError, ValueError) as error:
@@ -874,7 +1027,7 @@ def _validate_next_grounding(
         output["grounding"] = repair(output, contract, validate, error)
 
 
-def _grasp_repair(
+def _grasp_request(
     client: AgenticVLMClient,
     inputs: Mapping[str, Any],
     coordinate_space: str,
@@ -882,22 +1035,28 @@ def _grasp_repair(
     record_attempt: Any,
     *,
     run_dir: Path,
+    separate_front: Any | None = None,
 ) -> Any:
     used = False
 
-    def repair(output: dict[str, Any], contract: Mapping[str, Any], validate: Any, error: Exception) -> dict[str, Any]:
+    def request(
+        output: dict[str, Any], contract: Mapping[str, Any], validate: Any, error: Exception | None = None,
+    ) -> dict[str, Any]:
         nonlocal used
-        if used:
+        if used and error is not None:
             raise error
         used = True
-        context = {
-            key: inputs[key]
-            for key in (
-                "task_goal", "current_observations", "subgoal_start_observations", "recent_observations",
-                "current_observation", "saved_keyframe", "retained_keyframes", "video_subgoal_list",
-            )
-            if key in inputs
-        }
+        if separate_front is not None:
+            context = {"task_goal": inputs["task_goal"], "current_observation": separate_front()}
+        else:
+            context = {
+                key: inputs[key]
+                for key in (
+                    "task_goal", "current_observations", "subgoal_start_observations", "recent_observations",
+                    "current_observation", "saved_keyframe", "retained_keyframes", "video_subgoal_list",
+                )
+                if key in inputs
+            }
         rendered_context, images = _render_image_input(context, run_dir=run_dir)
         messages = [
             {"role": "system", "content": (
@@ -923,14 +1082,15 @@ def _grasp_repair(
             raise
         finally:
             record_attempt({
-                "phase": "grasp_repair",
+                "phase": "grasp_grounding" if separate_front is not None else "grasp_repair",
+                "image_inputs": context,
                 "messages": messages, "images": images, "raw_response": raw,
                 "output": {"next_subgoal": output["next_subgoal"], "grounding": grounding},
                 "vlm_latency_ms": latency, "request_to_json_ms": request_latency,
                 "validation_error": validation_error,
             })
 
-    return repair
+    return request
 
 
 def _canonicalize_planner_subgoals(
@@ -1560,7 +1720,7 @@ def run_episode(
             set(registry),
         )
         views = set(task_config["verification"].get("views", ["overall"]))
-        include_wrist = "wrist" in views
+        include_wrist = bool(args.view_sweep) or "wrist" in views
 
         initial_pairs = _sample_pairs(
             _observation_pairs(obs), args.max_initial_observations
@@ -1624,7 +1784,7 @@ def run_episode(
                 task_config=task_config,
             )
 
-        repair_first_grasp = _grasp_repair(
+        repair_first_grasp = _grasp_request(
             client, first_inputs, args.vlm_point_coordinate_space, episode_deadline, record_first_attempt,
             run_dir=run_dir,
         )
@@ -1818,7 +1978,6 @@ def run_episode(
             if native_execution is None:
                 raise RuntimeError("ActionExecutor did not retain native execution")
             final_pair = _observation_pairs(native_execution.obs_batch)[-1]
-            recent_pairs.append(final_pair)
             memory.record_action_finished(
                 runtime_status=action_result.status,
                 artifact_refs=artifact_refs,
@@ -1860,21 +2019,21 @@ def run_episode(
                 break
 
             call_dir = episode_dir / f"call_{decision_index}"
-            start_observation = _save_observation(
-                call_dir,
-                observation_id="subgoal_start_front",
-                pair=current_pair,
-                include_wrist=include_wrist,
-            )
-            observation_window = _save_observation_window(
-                call_dir,
-                pairs=list(recent_pairs),
-                prefix="recent",
-                include_wrist=include_wrist,
-                current_last=True,
-            )
-            sliding_observations = observation_window[:-1]
-            current_observation = observation_window[-1]
+            if args.view_sweep:
+                start_observations, sliding_observations, current_observation = _save_sweep_observations(
+                    call_dir, task_config["verification"], current_pair, list(recent_pairs), final_pair, native_step,
+                )
+            else:
+                start_observations = [_save_observation(
+                    call_dir, observation_id="subgoal_start_front", pair=current_pair, include_wrist=include_wrist,
+                )]
+                recent_pairs.append(final_pair)
+                observation_window = _save_observation_window(
+                    call_dir, pairs=list(recent_pairs), prefix="recent",
+                    include_wrist=include_wrist, current_last=True,
+                )
+                sliding_observations = observation_window[:-1]
+                current_observation = observation_window[-1]
             current_image_shape = final_pair[0].shape[:2]
             if current_image_shape != VLM_GROUNDING_IMAGE_SHAPE:
                 raise RuntimeError(
@@ -1884,7 +2043,7 @@ def run_episode(
             policy_index = _active_keyframe_policy(memory)
             follow_inputs = memory.build_followup_inputs(
                 verification_parameters=task_config["verification"],
-                subgoal_start_observations=[start_observation],
+                subgoal_start_observations=start_observations,
                 recent_observations=sliding_observations,
                 current_observation=current_observation,
                 keyframe_policy_index=policy_index,
@@ -1899,8 +2058,13 @@ def run_episode(
                 resolver=memory.resolver,
             )
 
+            if args.view_sweep:
+                counts = _check_sweep_images(images, follow_inputs, native_step)
+                record.setdefault("view_counts", []).append({
+                    "call": decision_index, "action_steps": native_step, **counts,
+                })
             followup_paths = _observation_path_map(
-                [start_observation, *sliding_observations, current_observation]
+                [*start_observations, *sliding_observations, current_observation]
             )
 
             def commit_followup(output: dict[str, Any], _attempt: int) -> None:
@@ -1919,15 +2083,18 @@ def run_episode(
                         "failed with a recovery subgoal; verification "
                         "correction must not request another robot movement"
                     )
+                # Keep the separate request's coordinates out of planning logs and retries.
+                execution_output = dict(output) if separate_grasp else output
                 _validate_next_grounding(
                     memory,
                     contracts,
-                    output,
+                    execution_output,
                     current_image_shape,
                     args.vlm_point_coordinate_space,
-                    repair=repair_followup_grasp,
+                    repair=None if separate_grasp else grasp_request,
+                    separate_grasp=grasp_request if separate_grasp else None,
                 )
-                memory.commit_followup(output)
+                memory.commit_followup(execution_output)
 
             followup_call_frame = int(
                 getattr(runtime.env.unwrapped, "elapsed_steps", 0)
@@ -1942,9 +2109,17 @@ def run_episode(
                     attempt=attempt,
                 )
 
-            repair_followup_grasp = _grasp_repair(
+            def save_grounding_front() -> dict[str, Any]:
+                return _save_observation(
+                    call_dir / "grasp_grounding", observation_id="current_front",
+                    pair=final_pair, include_wrist=False,
+                )
+
+            separate_grasp = bool(args.view_sweep) and task_config["verification"]["separate_grasp_grounding"]
+            grasp_request = _grasp_request(
                 client, follow_inputs, args.vlm_point_coordinate_space, episode_deadline, record_followup_attempt,
                 run_dir=run_dir,
+                separate_front=save_grounding_front if separate_grasp else None,
             )
             output, raw, latency, request_latency = _infer_and_commit(
                 client=client,
@@ -1973,7 +2148,10 @@ def run_episode(
                     ),
                 )
             _write_information_source_artifacts(memory, source_dir)
-            resolution = _decision_summary(memory, output)
+            decision_output = output
+            if separate_grasp and (next_execution := memory.current_execution()) is not None:
+                decision_output = {**output, "grounding": next_execution["grounding"]}
+            resolution = _decision_summary(memory, decision_output)
             record["decisions"].append(
                 {
                     "call": decision_index,
@@ -2112,7 +2290,8 @@ def main() -> None:
     if not 1 <= args.vlm_port <= 65535:
         raise ValueError("vlm_port must be between 1 and 65535")
 
-    run_dir = (args.save_dir / args.run_name).expanduser().resolve()
+    root = args.save_dir / args.view_sweep if args.view_sweep else args.save_dir
+    run_dir = (root / args.run_name).expanduser().resolve()
     if run_dir.exists() and args.overwrite:
         shutil.rmtree(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -2157,6 +2336,15 @@ def main() -> None:
         "f2g_checkpoint": f2g_health.get("checkpoint"),
     }
     run_config_path = run_dir / "run_config.json"
+    if args.view_sweep:
+        verification = _sweep_verification(args)
+        requested_config.update(
+            view_sweep=args.view_sweep,
+            verification=verification,
+            history_size=verification["k"],
+            max_initial_observations=args.max_initial_observations,
+        )
+        _record_view_plan(run_dir.parent, args.run_name, requested_config)
     if run_config_path.exists() and not args.overwrite:
         existing_config = json.loads(run_config_path.read_text(encoding="utf-8"))
         config_was_migrated = False
@@ -2220,16 +2408,18 @@ def main() -> None:
         )
         try:
             path = run_dir / "task_configs" / f"{task}.json"
+            if args.view_sweep:
+                path = run_dir.parent / f"base_{task}.json"
             init_log_path = run_dir / "vlm_logs" / f"{task}_init_planning.json"
             try:
                 task_config = None
-                if path.exists() and not args.overwrite:
+                if path.exists() and (args.view_sweep or not args.overwrite):
                     config = json.loads(path.read_text(encoding="utf-8"))
                     catalog = json.loads(ACTION_CATALOG_PATH.read_text(encoding="utf-8"))
                     try:
                         task_config = validate_task_config(config, catalog, task_name=task)
                     except (ValueError, TypeError) as error:
-                        if task_completed:
+                        if task_completed or args.view_sweep:
                             raise ValueError(f"cached config is invalid; use a new RUN_NAME: {error}") from error
                         _status(f"[agentic] {task}: regenerating invalid cached config: {error}")
                     else:
@@ -2247,6 +2437,13 @@ def main() -> None:
                         attempt_log_path=init_log_path,
                     )
                     _status(f"[agentic] {task}: init planning finished")
+                if args.view_sweep:
+                    effective_path = run_dir / "task_configs" / f"{task}.json"
+                    task_config = {**task_config, "verification": requested_config["verification"]}
+                    if effective_path.exists() and json.loads(effective_path.read_text(encoding="utf-8")) != task_config:
+                        raise ValueError("sweep base or effective task config changed; choose a fresh experiment name")
+                    _write_json(effective_path, task_config)
+                    _status(f"[agentic] {task}: forced verification {task_config['verification']}")
             except (ValueError, TypeError) as error:
                 init_failures[task] = {
                     "error": f"{type(error).__name__}: {error}",

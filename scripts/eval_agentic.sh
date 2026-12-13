@@ -24,11 +24,11 @@ TASKS="${TASKS:-BinFill, PickXtimes, SwingXtimes}"
 
 # Exact comma-separated episode IDs override NUM_EPISODES. Leave empty to run
 # episode IDs 0..NUM_EPISODES-1.
-EPISODE_IDS=""
-NUM_EPISODES=50
+EPISODE_IDS="${EPISODE_IDS:-}"
+NUM_EPISODES="${NUM_EPISODES:-50}"
 
 # Repeat the same benchmark episode IDs with the same metadata seed/difficulty.
-NUM_REPEATS=1
+NUM_REPEATS="${NUM_REPEATS:-1}"
 
 MAX_STEPS=3000
 MAX_DECISIONS=50
@@ -36,7 +36,7 @@ MAX_DECISIONS=50
 # execution, and verification correction calls.
 MAX_EPISODE_SECONDS=600
 HISTORY_SIZE=3
-HISTORY_STRIDE=16
+HISTORY_STRIDE="${HISTORY_STRIDE:-16}"
 MAX_INITIAL_OBSERVATIONS=16
 PLANNER_ATTEMPTS=3
 DEPTH_SCALE=0.001
@@ -49,10 +49,39 @@ GROUNDING_CAMERA_RESOLUTION="${GROUNDING_CAMERA_RESOLUTION:-768}"
 SAVE_DIR="runs/evaluation/agentic_v1"
 # Used exactly as written; no model-name suffix is added automatically.
 RUN_NAME="${RUN_NAME:-redundant_test_10_on_demand}"
+RESULT_DIR="$SAVE_DIR/$RUN_NAME"
 # true deletes this run directory; false resumes non-error episode records and
 # reuses an already generated task config.
 OVERWRITE=false
 USE_TASK_CONFIG_EXAMPLES="${USE_TASK_CONFIG_EXAMPLES:-true}"
+
+experiment_args=(
+    --tasks "$TASKS"
+    --episode-ids "$EPISODE_IDS"
+    --num-episodes "$NUM_EPISODES"
+    --num-repeats "$NUM_REPEATS"
+    --history-stride "$HISTORY_STRIDE"
+    --run-name "$RUN_NAME"
+)
+if [[ -n "${VIEW_SWEEP:-}" ]]; then
+    [[ $VIEW_SWEEP =~ ^[a-zA-Z0-9_-]+$ && $RUN_NAME =~ ^[a-zA-Z0-9_-]+$ ]] || {
+        echo "ERROR: invalid experiment or group name." >&2
+        exit 1
+    }
+    RUN_NAME="${RUN_NAME,,}"
+    RESULT_DIR="$SAVE_DIR/$VIEW_SWEEP/$RUN_NAME"
+    experiment_args+=(
+        --view-sweep "$VIEW_SWEEP"
+        --k-overall "${K_OVERALL:?}" --k-wrist "${K_WRIST:?}"
+        --init-overall "${INIT_OVERALL:?}" --init-wrist "${INIT_WRIST:?}"
+    )
+fi
+if [[ ${1:-} == --dry-run ]]; then
+    echo "Result directory: $RESULT_DIR"
+    printf '%q ' "${experiment_args[@]}"
+    printf '\n'
+    exit 0
+fi
 
 # =============================================================================
 # Three-environment/model configuration
@@ -156,6 +185,11 @@ VLM_STARTUP_TIMEOUT=1800
 F2G_STARTUP_TIMEOUT=300
 
 SERVER_LOG_DIR="$SAVE_DIR/server_logs"
+if [[ -n "${VIEW_SWEEP:-}" ]]; then
+    SERVER_LOG_DIR="$RESULT_DIR/server_logs"
+    # On explicit overwrite Python replaces the group directory after the services start.
+    if [[ $OVERWRITE == true ]]; then SERVER_LOG_DIR="$SAVE_DIR/server_logs/$VIEW_SWEEP"; fi
+fi
 EVAL_PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT/third_party/robomme_benchmark/src:$REPO_ROOT/packages/openpi-client/src${PYTHONPATH:+:$PYTHONPATH}"
 F2G_ENV_PREFIX="$MAMBA_ROOT_PREFIX/envs/$F2G_MAMBA_ENV"
 CACHE_ROOT="${CACHE_ROOT:-/data/zhuanglr/cache}"
@@ -206,7 +240,7 @@ fi
 # /data path that pathlib uses for saved observation images.
 RUN_MEDIA_ROOT=$(python3 -c \
     'from pathlib import Path; import sys; print(Path(sys.argv[1]).expanduser().resolve())' \
-    "$SAVE_DIR/$RUN_NAME")
+    "$RESULT_DIR")
 mkdir -p "$RUN_MEDIA_ROOT"
 if ((NUM_EPISODES < 1 || NUM_REPEATS < 1 || MAX_STEPS < 1 || MAX_DECISIONS < 1 || MAX_EPISODE_SECONDS < 1 || HISTORY_SIZE < 1 || HISTORY_STRIDE < 1 || MAX_INITIAL_OBSERVATIONS < 1 || PLANNER_ATTEMPTS < 1 || GROUNDING_CAMERA_RESOLUTION < 1)); then
     echo "ERROR: all episode, step, history, attempt, and resolution values must be positive." >&2
@@ -288,19 +322,14 @@ args=(
     --pre-eval-gpu-snapshot "$GPU_BASELINE_FILE"
     --depth-scale "$DEPTH_SCALE"
     --grounding-camera-resolution "$GROUNDING_CAMERA_RESOLUTION"
-    --tasks "$TASKS"
-    --episode-ids "$EPISODE_IDS"
-    --num-episodes "$NUM_EPISODES"
-    --num-repeats "$NUM_REPEATS"
+    "${experiment_args[@]}"
     --max-steps "$MAX_STEPS"
     --max-decisions "$MAX_DECISIONS"
     --max-episode-seconds "$MAX_EPISODE_SECONDS"
     --history-size "$HISTORY_SIZE"
-    --history-stride "$HISTORY_STRIDE"
     --max-initial-observations "$MAX_INITIAL_OBSERVATIONS"
     --planner-attempts "$PLANNER_ATTEMPTS"
     --save-dir "$SAVE_DIR"
-    --run-name "$RUN_NAME"
     "$overwrite_arg"
     "$examples_arg"
 )
@@ -347,7 +376,7 @@ echo "Agentic tasks: $TASKS"
 echo "Episodes: ${EPISODE_IDS:-0..$((NUM_EPISODES - 1))}"
 echo "Repeats: $NUM_REPEATS"
 echo "Per-episode wall-clock limit: ${MAX_EPISODE_SECONDS}s"
-echo "Result directory: $SAVE_DIR/$RUN_NAME"
+echo "Result directory: $RESULT_DIR"
 echo "vLLM local-media root: $RUN_MEDIA_ROOT"
 echo "Environments: VLM=$VLM_MAMBA_ENV, F2G=$F2G_MAMBA_ENV, eval=$EVAL_MAMBA_ENV"
 echo "Agentic VLM: $VLM_MODEL ($MODEL_PATH)"
