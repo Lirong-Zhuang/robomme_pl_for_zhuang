@@ -53,13 +53,15 @@ from harness.grounding_prompt import render_followup_output
 from harness.grounding_prompt import render_grounding_prompt
 from harness.grounding_prompt import render_subgoal_arguments
 from harness.init_planning import ACTION_CATALOG_PATH
-from harness.init_planning import build_init_planning_messages
-from harness.init_planning import prepare_generated_task_config
+from harness.init_planning import EXAMPLE_MODES
+from harness.init_planning import REQUIRED_FOLLOWUP_STATE_PHRASE
+from harness.init_planning import init_prompt_version
+from harness.init_planning import run_init_planning
 from harness.init_planning import validate_task_config
-from harness.prompts.init_prompt import DIRECT_INIT_PROMPT_VERSION
 from harness.task_memory import SubgoalResolver
 from harness.task_memory import TaskMemory
 from harness.vlm_client import AgenticVLMClient
+from harness.vlm_client import VLMJSONResponseError
 from oracle_plus.action_runtime import OraclePlusPlannerRuntime
 from robomme import robomme_env
 from robomme.env_record_wrapper import BenchmarkEnvBuilder
@@ -159,6 +161,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vlm-model", required=True)
     parser.add_argument("--vlm-model-path", required=True)
     parser.add_argument("--vlm-max-tokens", type=int, default=8192)
+    parser.add_argument("--vlm-init-retry-max-tokens", type=int, default=16384)
+    parser.add_argument("--vlm-model-context-limit", type=int, default=32768)
     parser.add_argument(
         "--vlm-point-coordinate-space",
         choices=sorted(VLM_POINT_COORDINATE_SPACES),
@@ -203,6 +207,12 @@ def parse_args() -> argparse.Namespace:
         "--use-task-config-examples",
         action=argparse.BooleanOptionalAction,
         default=True,
+    )
+    parser.add_argument(
+        "--task-config-example-mode",
+        choices=EXAMPLE_MODES,
+        default="on_demand",
+        help="read examples on model request or embed the original v1 candidate set",
     )
     return parser.parse_args()
 
@@ -650,32 +660,48 @@ def _save_observation_window(
     return result
 
 
-def _collect_images(value: Any) -> list[str]:
-    paths: list[str] = []
-    if isinstance(value, Mapping):
-        if value.get("image") == "<image>":
-            image_path = value.get("image_path")
-            if not isinstance(image_path, str):
-                raise ValueError("an <image> object is missing image_path")
-            paths.append(image_path)
-        for key, child in value.items():
-            if key not in {"image", "image_path"}:
-                paths.extend(_collect_images(child))
-    elif isinstance(value, (list, tuple)):
-        for child in value:
-            paths.extend(_collect_images(child))
-    return paths
-
-
 def _render_value(value: Any) -> str:
     if isinstance(value, str):
         return value
     return json.dumps(_jsonable(value), ensure_ascii=False, indent=2)
 
 
+def _render_image_input(value: Any, *, run_dir: Path) -> tuple[str, list[str]]:
+    """Render run-relative image paths and resolve the ordered attachments for vLLM."""
+    if isinstance(value, str):
+        return value, []
+
+    rendered = _jsonable(value)
+    relative_paths: list[str] = []
+
+    def shorten_paths(item: Any) -> None:
+        if isinstance(item, dict):
+            if item.get("image") == "<image>":
+                image_path = item.get("image_path")
+                if not isinstance(image_path, str):
+                    raise ValueError("an <image> object is missing image_path")
+                absolute_path = (run_dir / Path(image_path).expanduser()).resolve()
+                relative_path = os.path.relpath(absolute_path, run_dir)
+                item["image_path"] = relative_path
+                relative_paths.append(relative_path)
+            for key, child in item.items():
+                if key not in {"image", "image_path"}:
+                    shorten_paths(child)
+        elif isinstance(item, list):
+            for child in item:
+                shorten_paths(child)
+
+    shorten_paths(rendered)
+    return (
+        json.dumps(rendered, ensure_ascii=False, indent=2),
+        [str(run_dir / path) for path in relative_paths],
+    )
+
+
 def _build_planner_messages(
     task_config: Mapping[str, Any],
     *,
+    run_dir: Path,
     prompt_name: str,
     inputs: Mapping[str, Any],
     point_coordinate_space: str,
@@ -693,14 +719,12 @@ def _build_planner_messages(
             continue
         if field_name not in inputs:
             raise ValueError(f"planner input is missing {field_name!r}")
-        rendered[field_name] = _render_value(inputs[field_name])
-        image_paths.extend(_collect_images(inputs[field_name]))
+        rendered[field_name], paths = _render_image_input(inputs[field_name], run_dir=run_dir)
+        image_paths.extend(paths)
         if field_name == "saved_keyframe" and retained_keyframes:
-            rendered[field_name] += (
-                "\n\nSaved evidence from other keyframe policies\n"
-                + _render_value(retained_keyframes)
-            )
-            image_paths.extend(_collect_images(retained_keyframes))
+            evidence, paths = _render_image_input(retained_keyframes, run_dir=run_dir)
+            rendered[field_name] += "\n\nSaved evidence from other keyframe policies\n" + evidence
+            image_paths.extend(paths)
     user_prompt = template.format_map(rendered)
     placeholder_count = user_prompt.count("<image>")
     if placeholder_count != len(image_paths):
@@ -712,6 +736,8 @@ def _build_planner_messages(
         prompt["system_prompt"], task_config["subgoals"], contracts.contract, point_coordinate_space
     )
     first_plan = prompt_name == "first_planning"
+    if not first_plan and REQUIRED_FOLLOWUP_STATE_PHRASE not in " ".join(system_prompt.casefold().split()):
+        system_prompt += "\n\n" + REQUIRED_FOLLOWUP_STATE_PHRASE.capitalize()
     system_prompt += "\n\n" + render_subgoal_arguments(resolver, first_plan=first_plan)
     if "keyframe_policy" in inputs:
         system_prompt += (
@@ -824,6 +850,9 @@ def _validate_next_grounding(
         subgoal=output.get("next_subgoal"),
         arguments=output.get("arguments", {}),
     )
+    # Check executor-owned arguments before committing the next action so a
+    # malformed side or direction is retried as planning rather than executed.
+    resolve_action_arguments(resolved.action_name, subgoal=resolved.subgoal, arguments=resolved.arguments)
     def validate(value: Any) -> dict[str, Any]:
         adapted = contracts.adapt_vlm_output(resolved.action_name, value, semantic_arguments=resolved.arguments)
         pixels = convert_vlm_grounding_to_pixels(
@@ -851,6 +880,8 @@ def _grasp_repair(
     coordinate_space: str,
     episode_deadline: float,
     record_attempt: Any,
+    *,
+    run_dir: Path,
 ) -> Any:
     used = False
 
@@ -867,6 +898,7 @@ def _grasp_repair(
             )
             if key in inputs
         }
+        rendered_context, images = _render_image_input(context, run_dir=run_dir)
         messages = [
             {"role": "system", "content": (
                 "Locate the specified grasp. Return flat JSON with exactly point_xy and color_hint. "
@@ -874,10 +906,9 @@ def _grasp_repair(
                 'If unclear, return {"point_xy":null,"color_hint":null}.'
             )},
             {"role": "user", "content": (
-                f"Grasp: {output['next_subgoal']}\n{grasp_requirements(contract)}\n{_render_value(context)}"
+                f"Grasp: {output['next_subgoal']}\n{grasp_requirements(contract)}\n{rendered_context}"
             )},
         ]
-        images = _collect_images(context)
         reply, raw, latency, request_latency = client.infer_json(
             messages=messages, images=images, planning_phase="in_task_planning",
             timeout_seconds=_remaining_episode_seconds(episode_deadline),
@@ -932,15 +963,40 @@ def _infer_and_commit(
     last_error: Exception | None = None
     rejected_output: dict[str, Any] | None = None
     attempt = 0
+    output_limit = client.max_tokens
+    compact_init = False
     while attempt < attempts:
         attempt += 1
         request_messages = [dict(message) for message in messages]
-        if last_error is not None:
+        if compact_init:
+            request_messages[0]["content"] += (
+                "\n\nCompact Init response contract for this retry, once the example protocol permits "
+                "submitting a task config: In vlm_prompts, return only system_prompt for first_planning "
+                "and followup_planning. "
+                "Omit both user_prompt_template fields; the harness supplies those templates. "
+                "Keep each system_prompt short: list the configured subgoal keys and exact actions, "
+                "then state only the current task's sequence, identity, memory, and recovery rules. "
+                "Omit per-subgoal JSON examples and boilerplate grounding rules in these prompts; "
+                "the harness supplies the runtime format. Keep the remaining task_config.v1 fields."
+            )
+        if isinstance(last_error, VLMJSONResponseError):
+            reason = (
+                "The previous reply hit the output limit. Keep the prompt strings concise while preserving the required fields. "
+                if last_error.finish_reason == "length"
+                else "The previous reply was not valid JSON. Escape quotes and line breaks inside JSON strings. "
+            )
+            request_messages[-1]["content"] += (
+                "\n\n" + reason + "Start over and return one complete JSON object, not a continuation."
+            )
+        elif last_error is not None:
             correction = (
                 "\n\nYour previous JSON was rejected by the trusted harness: "
                 f"{type(last_error).__name__}: {last_error}.\n"
-                f"Rejected response data: {_render_value(rejected_output)}\n"
-                "Correct the rejected fields using the supplied evidence and field rules. "
+            )
+            if planning_phase != "init_planning":
+                correction += f"Rejected response data: {_render_value(rejected_output)}\n"
+            correction += (
+                "Correct the response using the supplied evidence and field rules. "
                 "Return the complete JSON object only."
             )
             request_messages[-1]["content"] += correction.replace("<image>", r"\u003cimage>")
@@ -955,6 +1011,7 @@ def _infer_and_commit(
                 images=images,
                 planning_phase=planning_phase,
                 timeout_seconds=request_timeout,
+                max_tokens=output_limit,
             )
         except Exception as error:
             if (
@@ -964,7 +1021,31 @@ def _infer_and_commit(
                 raise EpisodeTimeLimitReached(
                     "episode wall-clock limit reached during VLM request"
                 ) from error
-            raise
+            if planning_phase != "init_planning" or not isinstance(error, VLMJSONResponseError):
+                raise
+            if attempt_callback is not None:
+                attempt_callback(
+                    {
+                        "attempt": attempt,
+                        "messages": request_messages,
+                        "images": images,
+                        "output": None,
+                        "raw_response": error.raw_response,
+                        "vlm_latency_ms": error.vlm_latency_ms,
+                        "request_to_json_ms": error.request_to_json_ms,
+                        "finish_reason": error.finish_reason,
+                        "max_tokens": output_limit,
+                        "validation_error": f"{type(error).__name__}: {error}",
+                    }
+                )
+            if attempt == attempts:
+                raise
+            if error.finish_reason == "length":
+                output_limit = client.init_length_retry_budget(output_limit)
+                compact_init = True
+            last_error = error
+            rejected_output = None
+            continue
         if episode_deadline is not None:
             _remaining_episode_seconds(episode_deadline)
         try:
@@ -980,6 +1061,7 @@ def _infer_and_commit(
                         "raw_response": raw,
                         "vlm_latency_ms": latency,
                         "request_to_json_ms": request_latency,
+                        "max_tokens": output_limit,
                         "validation_error": f"{type(error).__name__}: {error}",
                     }
                 )
@@ -998,6 +1080,7 @@ def _infer_and_commit(
                         "raw_response": raw,
                         "vlm_latency_ms": latency,
                         "request_to_json_ms": request_latency,
+                        "max_tokens": output_limit,
                         "validation_error": None,
                     }
                 )
@@ -1072,6 +1155,7 @@ def _write_information_source_artifacts(
 def _describe_keyframe(
     *,
     client: AgenticVLMClient,
+    run_dir: Path,
     policy: Mapping[str, Any],
     observation: Mapping[str, Any],
     attempts: int,
@@ -1079,6 +1163,7 @@ def _describe_keyframe(
     attempt_callback: Any | None = None,
 ) -> str:
     instruction = policy.get("description_instruction")
+    rendered_observation, images = _render_image_input(observation, run_dir=run_dir)
     messages = [
         {
             "role": "system",
@@ -1093,11 +1178,10 @@ def _describe_keyframe(
             "content": (
                 f"Evidence instruction: {instruction}\n\n"
                 "Observation:\n"
-                f"{_render_value(observation)}"
+                f"{rendered_observation}"
             ),
         },
     ]
-    images = _collect_images(observation)
     description: str | None = None
 
     def validate(output: dict[str, Any], _attempt: int) -> None:
@@ -1135,54 +1219,61 @@ def _generate_task_config(
     output_path: Path,
     client: AgenticVLMClient,
     use_examples: bool,
+    example_mode: str,
     attempts: int,
     verification_k: int,
     verification_interval: int,
     attempt_log_path: Path,
 ) -> dict[str, Any]:
-    messages, catalog = build_init_planning_messages(
-        task_name=task,
-        output_path=output_path,
-        use_examples=use_examples,
-        verification_k=verification_k,
-        verification_interval=verification_interval,
-    )
-    config: dict[str, Any] | None = None
-
-    def validate(value: dict[str, Any], _attempt: int) -> None:
-        nonlocal config
-        config = prepare_generated_task_config(value, catalog, task_name=task)
-
+    effective_mode = example_mode if use_examples else "disabled"
     attempt_trace: dict[str, Any] = {
         "task": task,
         "planning_phase": "init_planning",
+        "init_prompt_version": init_prompt_version(effective_mode),
+        "example_mode": effective_mode,
         "attempts": [],
     }
+    round_number = 0
 
     def record_attempt(attempt: Mapping[str, Any]) -> None:
         attempt_trace["attempts"].append(
             {
+                "round": round_number,
                 "attempt": attempt["attempt"],
                 "output": attempt["output"],
                 "raw_response": attempt["raw_response"],
                 "vlm_latency_ms": attempt["vlm_latency_ms"],
                 "request_to_json_ms": attempt["request_to_json_ms"],
+                "usage": client.last_usage,
+                "max_tokens": attempt["max_tokens"],
+                "finish_reason": attempt.get("finish_reason"),
                 "validation_error": attempt["validation_error"],
             }
         )
         _write_json(attempt_log_path, attempt_trace)
 
-    _infer_and_commit(
-        client=client,
-        messages=messages,
-        images=[],
-        attempts=attempts,
-        planning_phase="init_planning",
-        validate_and_commit=validate,
-        attempt_callback=record_attempt,
+    def infer_round(messages: list[dict[str, str]], validate: Any) -> None:
+        nonlocal round_number
+        round_number += 1
+        _infer_and_commit(
+            client=client,
+            messages=messages,
+            images=[],
+            attempts=attempts,
+            planning_phase="init_planning",
+            validate_and_commit=validate,
+            attempt_callback=record_attempt,
+        )
+
+    config = run_init_planning(
+        task_name=task,
+        output_path=output_path,
+        use_examples=use_examples,
+        example_mode=example_mode,
+        verification_k=verification_k,
+        verification_interval=verification_interval,
+        infer_round=infer_round,
     )
-    if config is None:
-        raise AssertionError("init planning returned no validated task config")
     _write_json(output_path, config)
     return config
 
@@ -1490,6 +1581,7 @@ def run_episode(
         )
         messages, images = _build_planner_messages(
             task_config,
+            run_dir=run_dir,
             prompt_name="first_planning",
             inputs=first_inputs,
             point_coordinate_space=args.vlm_point_coordinate_space,
@@ -1534,6 +1626,7 @@ def run_episode(
 
         repair_first_grasp = _grasp_repair(
             client, first_inputs, args.vlm_point_coordinate_space, episode_deadline, record_first_attempt,
+            run_dir=run_dir,
         )
         first_output, raw, latency, request_latency = _infer_and_commit(
             client=client,
@@ -1572,6 +1665,7 @@ def run_episode(
 
                 description = _describe_keyframe(
                     client=client,
+                    run_dir=run_dir,
                     policy=memory.keyframe_policies[policy_index],
                     observation=selected,
                     attempts=args.planner_attempts,
@@ -1797,6 +1891,7 @@ def run_episode(
             )
             messages, images = _build_planner_messages(
                 task_config,
+                run_dir=run_dir,
                 prompt_name="followup_planning",
                 inputs=follow_inputs,
                 point_coordinate_space=args.vlm_point_coordinate_space,
@@ -1849,6 +1944,7 @@ def run_episode(
 
             repair_followup_grasp = _grasp_repair(
                 client, follow_inputs, args.vlm_point_coordinate_space, episode_deadline, record_followup_attempt,
+                run_dir=run_dir,
             )
             output, raw, latency, request_latency = _infer_and_commit(
                 client=client,
@@ -2002,6 +2098,8 @@ def main() -> None:
         ("planner_attempts", args.planner_attempts),
         ("grounding_camera_resolution", args.grounding_camera_resolution),
         ("vlm_max_tokens", args.vlm_max_tokens),
+        ("vlm_init_retry_max_tokens", args.vlm_init_retry_max_tokens),
+        ("vlm_model_context_limit", args.vlm_model_context_limit),
     ):
         if value < 1:
             raise ValueError(f"{name} must be positive")
@@ -2029,10 +2127,13 @@ def main() -> None:
         model_name=args.vlm_model,
         model_path=args.vlm_model_path,
         max_tokens=args.vlm_max_tokens,
+        init_retry_max_tokens=args.vlm_init_retry_max_tokens,
+        model_context_limit=args.vlm_model_context_limit,
     )
     if client.server_metadata.get("protocol") != "agentic_vllm_openai_v1":
         raise RuntimeError(f"wrong VLM protocol: {client.server_metadata}")
     f2g_health = F2GClient(base_url=args.f2g_url).health()
+    example_mode = args.task_config_example_mode if args.use_task_config_examples else "disabled"
     requested_config = {
         "tasks": tasks,
         "episode_ids": episode_ids,
@@ -2044,11 +2145,14 @@ def main() -> None:
         "history_stride": args.history_stride,
         "depth_scale": args.depth_scale,
         "grounding_camera_resolution": args.grounding_camera_resolution,
-        "init_prompt_version": DIRECT_INIT_PROMPT_VERSION,
+        "init_prompt_version": init_prompt_version(example_mode),
         "use_task_config_examples": args.use_task_config_examples,
+        "task_config_example_mode": example_mode,
         "vlm_model_name": client.server_metadata.get("model_name"),
         "vlm_model_path": client.server_metadata.get("model_path"),
         "vlm_max_tokens": client.server_metadata.get("max_tokens"),
+        "vlm_init_retry_max_tokens": client.init_retry_max_tokens,
+        "vlm_model_context_limit": client.model_context_limit,
         "vlm_point_coordinate_space": args.vlm_point_coordinate_space,
         "f2g_checkpoint": f2g_health.get("checkpoint"),
     }
@@ -2056,10 +2160,18 @@ def main() -> None:
     if run_config_path.exists() and not args.overwrite:
         existing_config = json.loads(run_config_path.read_text(encoding="utf-8"))
         config_was_migrated = False
+        if "task_config_example_mode" not in existing_config:
+            existing_config["task_config_example_mode"] = (
+                "embedded" if existing_config.get("use_task_config_examples", True) else "disabled"
+            )
+            config_was_migrated = True
         if "max_subgoal_attempts" in existing_config:
             existing_config.pop("max_subgoal_attempts")
             config_was_migrated = True
-        for key in ("vlm_point_coordinate_space", "max_episode_seconds"):
+        for key in (
+            "vlm_point_coordinate_space", "max_episode_seconds",
+            "vlm_init_retry_max_tokens", "vlm_model_context_limit",
+        ):
             if key not in existing_config:
                 existing_config[key] = requested_config[key]
                 config_was_migrated = True
@@ -2076,6 +2188,7 @@ def main() -> None:
     records_path = run_dir / "episodes.jsonl"
     completed: set[tuple[int, str, int]] = set()
     records: list[dict[str, Any]] = []
+    init_failures: dict[str, dict[str, Any]] = {}
     if records_path.exists() and not args.overwrite:
         for line in records_path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
@@ -2093,6 +2206,8 @@ def main() -> None:
             for episode_id in episode_ids
         ]
         task_completed = sum(key in completed for key in requested)
+        if task_completed == len(requested):
+            continue
         progress = tqdm(
             total=len(requested),
             initial=task_completed,
@@ -2105,31 +2220,41 @@ def main() -> None:
         )
         try:
             path = run_dir / "task_configs" / f"{task}.json"
-            if path.exists() and not args.overwrite:
-                _status(f"[agentic] {task}: reusing init planning configuration")
-                config = json.loads(path.read_text(encoding="utf-8"))
-                catalog = json.loads(
-                    ACTION_CATALOG_PATH.read_text(encoding="utf-8")
-                )
-                task_config = validate_task_config(
-                    config,
-                    catalog,
-                    task_name=task,
-                )
-            else:
-                task_config = _generate_task_config(
-                    task=task,
-                    output_path=path,
-                    client=client,
-                    use_examples=args.use_task_config_examples,
-                    attempts=args.planner_attempts,
-                    verification_k=args.history_size,
-                    verification_interval=args.history_stride,
-                    attempt_log_path=(
-                        run_dir / "vlm_logs" / f"{task}_init_planning.json"
-                    ),
-                )
-                _status(f"[agentic] {task}: init planning finished")
+            init_log_path = run_dir / "vlm_logs" / f"{task}_init_planning.json"
+            try:
+                task_config = None
+                if path.exists() and not args.overwrite:
+                    config = json.loads(path.read_text(encoding="utf-8"))
+                    catalog = json.loads(ACTION_CATALOG_PATH.read_text(encoding="utf-8"))
+                    try:
+                        task_config = validate_task_config(config, catalog, task_name=task)
+                    except (ValueError, TypeError) as error:
+                        if task_completed:
+                            raise ValueError(f"cached config is invalid; use a new RUN_NAME: {error}") from error
+                        _status(f"[agentic] {task}: regenerating invalid cached config: {error}")
+                    else:
+                        _status(f"[agentic] {task}: reusing init planning configuration")
+                if task_config is None:
+                    task_config = _generate_task_config(
+                        task=task,
+                        output_path=path,
+                        client=client,
+                        use_examples=args.use_task_config_examples,
+                        example_mode=args.task_config_example_mode,
+                        attempts=args.planner_attempts,
+                        verification_k=args.history_size,
+                        verification_interval=args.history_stride,
+                        attempt_log_path=init_log_path,
+                    )
+                    _status(f"[agentic] {task}: init planning finished")
+            except (ValueError, TypeError) as error:
+                init_failures[task] = {
+                    "error": f"{type(error).__name__}: {error}",
+                    "unrun_episodes": len(requested) - task_completed,
+                    "init_log": str(init_log_path) if init_log_path.is_file() else None,
+                }
+                _status(f"[agentic] {task}: init planning failed: {init_failures[task]['error']}")
+                continue
             for repeat_id, task_name, episode_id in requested:
                 key = (repeat_id, task_name, episode_id)
                 if key in completed:
@@ -2192,11 +2317,15 @@ def main() -> None:
         },
         "gpu_before_eval": pre_eval_gpu,
         "vlm": metrics,
+        "vlm_init_retry_max_tokens": client.init_retry_max_tokens,
+        "vlm_model_context_limit": client.model_context_limit,
         "f2g": f2g_health,
         "depth_scale": args.depth_scale,
         "grounding_camera_resolution": args.grounding_camera_resolution,
         "vlm_point_coordinate_space": args.vlm_point_coordinate_space,
-        "init_prompt_version": DIRECT_INIT_PROMPT_VERSION,
+        "init_prompt_version": init_prompt_version(example_mode),
+        "task_config_example_mode": example_mode,
+        "init_failures": init_failures,
     }
     _write_json(run_dir / "summary.json", summary)
     client.close()
@@ -2205,10 +2334,10 @@ def main() -> None:
         f"[agentic] evaluation complete: {success_metrics['successes']}/{len(records)} successful, "
         f"{error_count} errors"
     )
-    if error_count:
+    if error_count or init_failures:
         _status(
             f"[agentic] evaluation failed: {error_count} episode error(s); "
-            f"details: {records_path}"
+            f"{len(init_failures)} task(s) failed init; details: {run_dir / 'summary.json'}"
         )
         raise SystemExit(1)
 

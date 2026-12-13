@@ -48,11 +48,11 @@ GROUNDING_CAMERA_RESOLUTION="${GROUNDING_CAMERA_RESOLUTION:-768}"
 
 SAVE_DIR="runs/evaluation/agentic_v1"
 # Used exactly as written; no model-name suffix is added automatically.
-RUN_NAME="${RUN_NAME:-taskgoal_policy_test_2}"
+RUN_NAME="${RUN_NAME:-redundant_test_10_on_demand}"
 # true deletes this run directory; false resumes non-error episode records and
 # reuses an already generated task config.
 OVERWRITE=false
-USE_TASK_CONFIG_EXAMPLES=true
+USE_TASK_CONFIG_EXAMPLES="${USE_TASK_CONFIG_EXAMPLES:-true}"
 
 # =============================================================================
 # Three-environment/model configuration
@@ -94,7 +94,12 @@ case "$VLM_MODEL" in
 esac
 
 VLM_MAX_TOKENS=8192
+VLM_INIT_RETRY_MAX_TOKENS="${VLM_INIT_RETRY_MAX_TOKENS:-16384}"
 VLM_MAX_MODEL_LEN=32768
+if [[ ! "$VLM_INIT_RETRY_MAX_TOKENS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: VLM_INIT_RETRY_MAX_TOKENS must be a positive integer." >&2
+    exit 1
+fi
 # Target vLLM GPU memory in GiB (1 GiB = 1024 MiB). The launcher converts
 # this value to vLLM's --gpu-memory-utilization after querying the selected GPU.
 VLM_GPU_MEMORY_GB="${VLM_GPU_MEMORY_GB:-48}"
@@ -259,7 +264,6 @@ case "$USE_TASK_CONFIG_EXAMPLES" in
     false) examples_arg="--no-use-task-config-examples" ;;
     *) echo "ERROR: USE_TASK_CONFIG_EXAMPLES must be true or false." >&2; exit 1 ;;
 esac
-
 # Capture the card state before either process belonging to this evaluation is
 # started. This keeps F2G out of the "other programs before eval" baseline.
 mkdir -p "$SERVER_LOG_DIR"
@@ -277,6 +281,8 @@ args=(
     --vlm-model "$VLM_SERVED_MODEL_NAME"
     --vlm-model-path "$MODEL_PATH"
     --vlm-max-tokens "$VLM_MAX_TOKENS"
+    --vlm-init-retry-max-tokens "$VLM_INIT_RETRY_MAX_TOKENS"
+    --vlm-model-context-limit "$VLM_MAX_MODEL_LEN"
     --vlm-point-coordinate-space "$VLM_POINT_COORDINATE_SPACE"
     --f2g-url "http://$F2G_HOST:$F2G_PORT"
     --pre-eval-gpu-snapshot "$GPU_BASELINE_FILE"

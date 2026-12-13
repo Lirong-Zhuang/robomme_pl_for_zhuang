@@ -4,12 +4,14 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from harness.grounding_prompt import render_followup_output
 from harness.grounding_prompt import render_grounding_prompt
 from harness.grounding_prompt import render_subgoal_arguments
 from harness.init_planning import build_init_planning_messages
 from harness.init_planning import prepare_generated_task_config
+from harness.init_planning import run_init_planning
 from harness.init_planning import validate_task_config
 from harness.prompts import build_task_init_messages
 from harness.prompts.init_prompt import DIRECT_INIT_PROMPT_VERSION
@@ -18,6 +20,51 @@ from harness.task_memory import TaskMemory
 
 
 class DirectInitPlanningPromptTests(unittest.TestCase):
+    def test_missing_grounding_heading_is_rendered_from_catalog_at_runtime(self) -> None:
+        resources = Path(__file__).resolve().parents[1] / "resources"
+        catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())
+        config = json.loads((resources / "task_config_examples" / "task_goal_only.json").read_text())
+        contracts = {action["name"]: action["perception"] for action in catalog["actions"]}
+        for prompt in config["vlm_prompts"].values():
+            before, _, grounding = prompt["system_prompt"].partition("\n\nVLM grounding\n")
+            _, _, output = grounding.partition("\n\nOutput\n")
+            prompt["system_prompt"] = f"{before}\n\nOutput\n{output}"
+
+        validated = prepare_generated_task_config(config, catalog, task_name="BinFill")
+        for phase, prompt in validated["vlm_prompts"].items():
+            with self.subTest(phase=phase):
+                original = prompt["system_prompt"]
+                self.assertNotIn("VLM grounding", original)
+                rendered = render_grounding_prompt(
+                    original, validated["subgoals"], contracts.__getitem__, "normalized_1000"
+                )
+                self.assertEqual(rendered.count("\nVLM grounding\n"), 1)
+                self.assertIn("pickup_cube: object:", rendered)
+                self.assertIn("normalized to 0–1000 on current_front", rendered)
+                self.assertIn("not_required", rendered)
+                self.assertLess(rendered.index("\nVLM grounding\n"), rendered.index("\nOutput\n"))
+
+        config["vlm_prompts"]["first_planning"]["system_prompt"] = config["vlm_prompts"]["first_planning"][
+            "system_prompt"
+        ].replace("solve_pickup", "unknown_action")
+        with self.assertRaisesRegex(ValueError, "action mappings are inconsistent"):
+            prepare_generated_task_config(config, catalog, task_name="BinFill")
+
+    def test_compact_init_can_omit_both_user_templates(self) -> None:
+        resources = Path(__file__).resolve().parents[1] / "resources"
+        catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())
+        config = json.loads((resources / "task_config_examples" / "task_goal_plus_keyframes.json").read_text())
+        for section in config["vlm_prompts"].values():
+            del section["user_prompt_template"]
+        restored = prepare_generated_task_config(config, catalog, task_name="ButtonUnmaskSwap")
+        first = restored["vlm_prompts"]["first_planning"]["user_prompt_template"]
+        followup = restored["vlm_prompts"]["followup_planning"]["user_prompt_template"]
+        self.assertIn("next_subgoal_key, next_subgoal, arguments, and grounding", first)
+        self.assertIn("{current_subgoal_sequence}", followup)
+        for template in (first, followup):
+            self.assertIn("plus keyframe_save", template)
+            self.assertIn("{keyframe_policy}", template)
+
     def test_binfill_followup_separates_verification_from_grounding(self) -> None:
         resources = Path(__file__).resolve().parents[1] / "resources"
         catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())
@@ -117,6 +164,7 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
             messages, _ = build_init_planning_messages(
                 task_name="BinFill",
                 output_path=Path(directory) / "BinFill.json",
+                example_mode="embedded",
             )
 
         system = messages[0]["content"]
@@ -132,6 +180,7 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
             messages, _ = build_init_planning_messages(
                 task_name="ButtonUnmask",
                 output_path=Path(directory) / "ButtonUnmask.json",
+                example_mode="embedded",
             )
 
         user = messages[1]["content"]
@@ -155,6 +204,7 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
             messages, _ = build_init_planning_messages(
                 task_name="ButtonUnmaskSwap",
                 output_path=Path(directory) / "ButtonUnmaskSwap.json",
+                example_mode="embedded",
             )
 
         user = messages[1]["content"]
@@ -324,6 +374,7 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
             direct, _ = build_init_planning_messages(
                 task_name="VideoUnmask",
                 output_path=Path(directory) / "VideoUnmask.json",
+                example_mode="embedded",
             )
         tool = build_task_init_messages(
             task_name="VideoUnmask",
@@ -336,6 +387,171 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
             self.assertIn("consult multiple structural examples as needed", messages[0]["content"])
             self.assertIn("Use both only if omitting either leaves a gap", messages[0]["content"])
         self.assertIn("use complementary structure from multiple examples", direct[1]["content"])
+
+    def test_on_demand_first_request_only_lists_example_ids(self) -> None:
+        messages, _ = build_init_planning_messages(
+            task_name="ButtonUnmaskSwap", output_path=Path("unused.json"),
+        )
+        system, user = (message["content"] for message in messages)
+        self.assertIn('"read_example":{"ids":["id_from_index"]}', system)
+        self.assertIn("Task Configuration Exemplar Selection Index", user)
+        self.assertIn("`keyframe_sequence`", user)
+        self.assertIn("not a task, action or destination", system)
+        self.assertIn("Apply the pattern to the current task", user)
+        self.assertIn("Your first reply must be a single read request", system)
+        self.assertIn("before generating task_config.v1", user)
+        self.assertNotIn("README.md", user)
+        self.assertNotIn("task_goal_plus_keyframes.json", user)
+        self.assertNotIn('"schema_version":"task_config.v1"', user)
+
+    def test_on_demand_reads_only_requested_examples_and_validates_final_config(self) -> None:
+        from harness import init_planning
+
+        example_dir = init_planning.EXAMPLE_SELECTION_INDEX_PATH.parent
+        fixture = json.loads((example_dir / "task_goal_only.json").read_text(encoding="utf-8"))
+        generated = json.loads(json.dumps(fixture))
+        for prompt in generated["vlm_prompts"].values():
+            prompt["system_prompt"] += "\nFor the active color, finish its requested count before advancing."
+        requests = []
+
+        def infer_round(messages, validate):
+            requests.append(messages)
+            if len(requests) == 1:
+                for bad_ids in ([], ["../task_goal_only.json"], ["video_list", "video_list"]):
+                    with self.assertRaises(ValueError):
+                        validate({"read_example": {"ids": bad_ids}}, 1)
+                validate({"read_example": {"ids": ["video_list", "keyframe_single"]}}, 2)
+            elif len(requests) == 2:
+                with self.assertRaisesRegex(ValueError, "unread"):
+                    validate({"read_example": {"ids": ["video_list"]}}, 1)
+                validate({"read_example": {"ids": ["task_goal_only"]}}, 2)
+            else:
+                validate(generated, 1)
+
+        with mock.patch.object(init_planning, "_load_json", wraps=init_planning._load_json) as load:
+            result = run_init_planning(
+                task_name="BinFill", output_path=Path("unused.json"), use_examples=True,
+                example_mode="on_demand", verification_k=3, verification_interval=16,
+                infer_round=infer_round,
+            )
+
+        self.assertEqual(result, generated)
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(
+            [call.args[0].name for call in load.call_args_list],
+            ["action_catalog.json", "task_goal_plus_video_subgoal_list.json",
+             "task_goal_plus_keyframes_single_reference.json", "task_goal_only.json"],
+        )
+        first_result, first_reminder = requests[1][-1]["content"].split("\n", 1)[1].split("\n\n", 1)
+        self.assertEqual(set(json.loads(first_result)), {"video_list", "keyframe_single"})
+        self.assertIn("Check each destination", first_reminder)
+        second_result = requests[2][-1]["content"].split("\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(set(json.loads(second_result)), {"task_goal_only"})
+
+    def test_on_demand_accepts_matching_exemplar_when_valid_for_current_task(self) -> None:
+        from harness import init_planning
+
+        fixture = json.loads(
+            (init_planning.EXAMPLE_SELECTION_INDEX_PATH.parent / "task_goal_only.json").read_text(encoding="utf-8")
+        )
+        replies = iter(({"read_example": {"ids": ["task_goal_only"]}}, fixture))
+
+        def infer_round(_messages, validate):
+            validate(next(replies), 1)
+
+        result = run_init_planning(
+            task_name="BinFill", output_path=Path("unused.json"), use_examples=True,
+            example_mode="on_demand", verification_k=3, verification_interval=16,
+            infer_round=infer_round,
+        )
+        self.assertEqual(result, fixture)
+
+    def test_wrong_known_task_actions_are_rejected_before_episode(self) -> None:
+        from harness import init_planning
+
+        resources = init_planning.EXAMPLE_SELECTION_INDEX_PATH.parent
+        binfill = json.loads((resources / "task_goal_only.json").read_text(encoding="utf-8"))
+        catalog = json.loads(init_planning.ACTION_CATALOG_PATH.read_text(encoding="utf-8"))
+        with self.assertRaisesRegex(ValueError, r"PickXtimes.*solve_put_into_bin.*solve_putonto_target"):
+            prepare_generated_task_config(binfill, catalog, task_name="PickXtimes")
+        place = json.dumps(binfill).replace("solve_put_into_bin", "solve_putonto_target")
+        self.assertEqual(prepare_generated_task_config(json.loads(place), catalog, task_name="PickXtimes")
+                         ["subgoals"][1]["action_name"], "solve_putonto_target")
+        with self.assertRaisesRegex(ValueError, r"SwingXtimes.*solve_putonto_target.*solve_putdown"):
+            prepare_generated_task_config(json.loads(place), catalog, task_name="SwingXtimes")
+
+    def test_preflight_repairs_invalid_templates_and_rejects_invalid_runtime_settings(self) -> None:
+        from harness import init_planning
+
+        resources = init_planning.EXAMPLE_SELECTION_INDEX_PATH.parent
+        catalog = json.loads(init_planning.ACTION_CATALOG_PATH.read_text(encoding="utf-8"))
+        config = json.loads((resources / "task_goal_plus_keyframes.json").read_text(encoding="utf-8"))
+        first = config["vlm_prompts"]["first_planning"]
+        followup = config["vlm_prompts"]["followup_planning"]
+        first["user_prompt_template"] += '\nReturn {"grounding": null}.'
+        del followup["user_prompt_template"]
+        followup["system_prompt"] = followup["system_prompt"].replace(
+            init_planning.REQUIRED_FOLLOWUP_STATE_PHRASE.capitalize(), ""
+        )
+        repaired = prepare_generated_task_config(config, catalog, task_name="ButtonUnmaskSwap")
+        for phase in ("first_planning", "followup_planning"):
+            template = repaired["vlm_prompts"][phase]["user_prompt_template"]
+            self.assertIn("{keyframe_policy}", template)
+            self.assertNotIn('{"grounding": null}', template)
+        self.assertIn("{current_subgoal_sequence}", repaired["vlm_prompts"]["followup_planning"]["user_prompt_template"])
+
+        config["verification"]["interval"] = 0
+        with self.assertRaisesRegex(ValueError, "verification.interval must be a positive integer"):
+            prepare_generated_task_config(config, catalog, task_name="ButtonUnmaskSwap")
+        config["verification"]["interval"] = 16
+        config["keyframes"][1]["stop_when"] = None
+        with self.assertRaisesRegex(ValueError, "sequence requires a stop_when"):
+            prepare_generated_task_config(config, catalog, task_name="ButtonUnmaskSwap")
+
+    def test_on_demand_rejects_config_until_an_example_has_been_read(self) -> None:
+        from harness import init_planning
+
+        fixture = json.loads(
+            (init_planning.EXAMPLE_SELECTION_INDEX_PATH.parent / "task_goal_only.json").read_text(encoding="utf-8")
+        )
+        def infer_round(messages, validate):
+            if len(messages) == 2:
+                with self.assertRaisesRegex(ValueError, "read at least one exemplar"):
+                    validate(fixture, 1)
+                validate({"read_example": {"ids": ["task_goal_only"]}}, 2)
+            else:
+                self.assertIn("read_example results", messages[-1]["content"])
+                validate(fixture, 1)
+
+        result = run_init_planning(
+            task_name="BinFill", output_path=Path("unused.json"), use_examples=True,
+            example_mode="on_demand", verification_k=3, verification_interval=16,
+            infer_round=infer_round,
+        )
+        self.assertEqual(result, fixture)
+
+    def test_explicit_no_examples_mode_can_submit_a_config_directly(self) -> None:
+        from harness import init_planning
+
+        fixture = json.loads(
+            (init_planning.EXAMPLE_SELECTION_INDEX_PATH.parent / "task_goal_only.json").read_text(encoding="utf-8")
+        )
+
+        def infer_round(messages, validate):
+            self.assertEqual(len(messages), 2)
+            self.assertNotIn("read_example", messages[0]["content"])
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                validate({"read_example": {"ids": ["task_goal_only"]}}, 1)
+            validate(fixture, 2)
+
+        with mock.patch.object(init_planning, "_load_json", wraps=init_planning._load_json) as load:
+            result = run_init_planning(
+                task_name="BinFill", output_path=Path("unused.json"), use_examples=False,
+                example_mode="on_demand", verification_k=3, verification_interval=16,
+                infer_round=infer_round,
+            )
+        self.assertEqual(result, fixture)
+        self.assertEqual([call.args[0].name for call in load.call_args_list], ["action_catalog.json"])
 
     def test_tool_prompt_transport_remains_available(self) -> None:
         messages = build_task_init_messages(
