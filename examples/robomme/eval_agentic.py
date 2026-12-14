@@ -123,6 +123,15 @@ def _status(message: str) -> None:
     tqdm.write(message, file=STATUS_STREAM)
 
 
+def _eval_eta(remaining: int, timed_episodes: int, elapsed: float) -> str:
+    if remaining and not timed_episodes:
+        return "ETA --:--:--"
+    seconds = round(remaining * elapsed / timed_episodes) if remaining else 0
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    return f"ETA {hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
 def _csv(value: str) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
@@ -2387,12 +2396,18 @@ def main() -> None:
                 completed.add(
                     (record["repeat_id"], record["task"], record["episode_id"])
                 )
-    for task in tasks:
-        requested = [
+    requested_by_task = {
+        task: [
             (repeat_id, task, episode_id)
             for repeat_id in range(1, args.num_repeats + 1)
             for episode_id in episode_ids
         ]
+        for task in tasks
+    }
+    remaining = sum(key not in completed for keys in requested_by_task.values() for key in keys)
+    timed_episodes = 0
+    episode_seconds = 0.0
+    for task, requested in requested_by_task.items():
         task_completed = sum(key in completed for key in requested)
         if task_completed == len(requested):
             continue
@@ -2403,8 +2418,9 @@ def main() -> None:
             file=STATUS_STREAM,
             dynamic_ncols=True,
             bar_format=(
-                "{desc}: {n_fmt}/{total_fmt} |{bar}| {percentage:3.0f}%"
+                "{desc}: {n_fmt}/{total_fmt} |{bar}| {percentage:3.0f}%{postfix}"
             ),
+            postfix=_eval_eta(remaining, timed_episodes, episode_seconds),
         )
         try:
             path = run_dir / "task_configs" / f"{task}.json"
@@ -2445,6 +2461,8 @@ def main() -> None:
                     _write_json(effective_path, task_config)
                     _status(f"[agentic] {task}: forced verification {task_config['verification']}")
             except (ValueError, TypeError) as error:
+                remaining -= len(requested) - task_completed
+                progress.set_postfix_str(_eval_eta(remaining, timed_episodes, episode_seconds), refresh=False)
                 init_failures[task] = {
                     "error": f"{type(error).__name__}: {error}",
                     "unrun_episodes": len(requested) - task_completed,
@@ -2457,6 +2475,7 @@ def main() -> None:
                 if key in completed:
                     continue
 
+                episode_start = time.monotonic()
                 record = run_episode(
                     task=task_name,
                     episode_id=episode_id,
@@ -2485,6 +2504,10 @@ def main() -> None:
                     )
                 )
                 _write_jsonl(records_path, records)
+                episode_seconds += time.monotonic() - episode_start
+                timed_episodes += 1
+                remaining -= 1
+                progress.set_postfix_str(_eval_eta(remaining, timed_episodes, episode_seconds), refresh=False)
                 progress.update(1)
                 if record["status"] == "error":
                     error_text = " ".join(
