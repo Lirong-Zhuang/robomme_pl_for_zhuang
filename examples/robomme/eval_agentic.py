@@ -60,6 +60,7 @@ from harness.init_planning import run_init_planning
 from harness.init_planning import validate_task_config
 from harness.task_memory import SubgoalResolver
 from harness.task_memory import TaskMemory
+from harness.task_memory import followup_verification_parameters
 from harness.vlm_client import AgenticVLMClient
 from harness.vlm_client import VLMJSONResponseError
 from oracle_plus.action_runtime import OraclePlusPlannerRuntime
@@ -736,8 +737,14 @@ def _build_planner_messages(
         prompt["system_prompt"], task_config["subgoals"], contracts.contract, point_coordinate_space
     )
     first_plan = prompt_name == "first_planning"
-    if not first_plan and REQUIRED_FOLLOWUP_STATE_PHRASE not in " ".join(system_prompt.casefold().split()):
-        system_prompt += "\n\n" + REQUIRED_FOLLOWUP_STATE_PHRASE.capitalize()
+    if not first_plan:
+        system_prompt += (
+            "\n\nObservation availability overrides generic camera requirements. "
+            "Pre-action, process and current views may each be missing. "
+            "Use the supplied evidence only. Never infer a missing view or transition."
+        )
+        if REQUIRED_FOLLOWUP_STATE_PHRASE not in " ".join(system_prompt.casefold().split()):
+            system_prompt += "\n\n" + REQUIRED_FOLLOWUP_STATE_PHRASE.capitalize()
     system_prompt += "\n\n" + render_subgoal_arguments(resolver, first_plan=first_plan)
     if "keyframe_policy" in inputs:
         system_prompt += (
@@ -1791,7 +1798,8 @@ def run_episode(
                 mask_paths=grounding_artifacts["masks"],
                 overlay_paths=grounding_artifacts["overlays"],
             )
-            recent_pairs: deque[tuple[np.ndarray, np.ndarray]] = deque(
+            # The newest of the k distinct action steps is the current observation.
+            recent_samples: deque[tuple[int, tuple[np.ndarray, np.ndarray]]] = deque(
                 maxlen=verification_k
             )
             native_step = 0
@@ -1807,7 +1815,7 @@ def run_episode(
                     point_yx=point_yx,
                 )
                 if native_step % verification_stride == 0:
-                    recent_pairs.append(_observation_pairs(step[0])[-1])
+                    recent_samples.append((native_step, _observation_pairs(step[0])[-1]))
 
             action_result = executor.execute(
                 grounded.request,
@@ -1818,7 +1826,6 @@ def run_episode(
             if native_execution is None:
                 raise RuntimeError("ActionExecutor did not retain native execution")
             final_pair = _observation_pairs(native_execution.obs_batch)[-1]
-            recent_pairs.append(final_pair)
             memory.record_action_finished(
                 runtime_status=action_result.status,
                 artifact_refs=artifact_refs,
@@ -1864,17 +1871,25 @@ def run_episode(
                 call_dir,
                 observation_id="subgoal_start_front",
                 pair=current_pair,
-                include_wrist=include_wrist,
+                include_wrist=False,
             )
+            # A stride-aligned final step was already sampled. Replace it without
+            # evicting an earlier process frame from the bounded window.
+            if recent_samples and recent_samples[-1][0] == native_step:
+                recent_samples.pop()
+            recent_samples.append((native_step, final_pair))
+            window_steps, window_pairs = zip(*recent_samples, strict=True)
             observation_window = _save_observation_window(
                 call_dir,
-                pairs=list(recent_pairs),
+                pairs=list(window_pairs),
                 prefix="recent",
                 include_wrist=include_wrist,
                 current_last=True,
             )
             sliding_observations = observation_window[:-1]
             current_observation = observation_window[-1]
+            for observation, step_number in zip(sliding_observations, window_steps[:-1], strict=True):
+                observation["action_step"] = step_number
             current_image_shape = final_pair[0].shape[:2]
             if current_image_shape != VLM_GROUNDING_IMAGE_SHAPE:
                 raise RuntimeError(
@@ -1883,7 +1898,11 @@ def run_episode(
                 )
             policy_index = _active_keyframe_policy(memory)
             follow_inputs = memory.build_followup_inputs(
-                verification_parameters=task_config["verification"],
+                verification_parameters=followup_verification_parameters(
+                    task_config["verification"],
+                    start=start_observation,
+                    current=current_observation,
+                ),
                 subgoal_start_observations=[start_observation],
                 recent_observations=sliding_observations,
                 current_observation=current_observation,

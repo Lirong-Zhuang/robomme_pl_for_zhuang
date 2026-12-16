@@ -66,6 +66,39 @@ _FOLLOWUP_STATUS_ALIASES = {
 }
 
 
+def followup_verification_parameters(
+    verification: Mapping[str, Any],
+    *,
+    start: Mapping[str, Any],
+    current: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Describe the delivered cameras and window without changing the Init plan.
+
+    Eval uses the same cameras at every window timepoint. A short action
+    changes the number of attachments, not the configured per-camera limit.
+    """
+    k = verification["k"]
+    views = [camera for camera in ("overall", "wrist") if camera in current]
+    return {
+        "k": k,
+        "k_includes_current": True,
+        "views": views,
+        "separate_grasp_grounding": False,
+        "interval": verification["interval"],
+        "interval_unit": verification["interval_unit"],
+        "k_overall": k if "overall" in views else 0,
+        "k_wrist": k if "wrist" in views else 0,
+        "init_overall": int("overall" in start),
+        "init_wrist": int("wrist" in start),
+        "selection_reason": (
+            "Fixed experiment. Per-camera k includes the current observation and up to k - 1 "
+            "earlier process frames. A zero disables both for that camera. "
+            "The init flags select separate pre-action views outside k. "
+            "Short actions may supply fewer frames. Use only the evidence actually supplied."
+        ),
+    }
+
+
 def _normalized_text(value: str) -> str:
     return " ".join(value.casefold().split())
 
