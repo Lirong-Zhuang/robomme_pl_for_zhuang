@@ -40,7 +40,8 @@ def _base_config(evaluator):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def test_sweep_reuses_one_plan_and_saves_effective_configs(evaluator, tmp_path, monkeypatch):
+@pytest.fixture
+def mock_run(evaluator, tmp_path, monkeypatch):
     ev = evaluator
     ev._write_json(tmp_path / "gpu.json", {})
     base = _base_config(ev)
@@ -53,10 +54,61 @@ def test_sweep_reuses_one_plan_and_saves_effective_configs(evaluator, tmp_path, 
     ev.F2GClient.return_value.health.return_value = {}
     episode = mock.Mock(return_value={"task": "BinFill", "status": "success", "repeat_id": 1, "episode_id": 0})
     monkeypatch.setattr(ev, "run_episode", episode)
+    monkeypatch.delenv("VIEW_PLAN", raising=False)
+    return base, init, episode
+
+
+def test_sweep_keeps_episode_errors_and_retries_only_those_on_resume(evaluator, tmp_path, monkeypatch, mock_run):
+    _, _, episode = mock_run
+    args = _args(tmp_path, "0", (3, 3, 1, 1))
+    args[args.index("--num-episodes") + 1] = "2"
+    monkeypatch.setattr(sys, "argv", args)
+    success = episode.return_value
+    episode.side_effect = [
+        {**success, "status": "error", "error": "invalid release"},
+        {**success, "episode_id": 1},
+        success,
+    ]
+    evaluator.main()
+    summary = tmp_path / "test/0/summary.json"
+    result = json.loads(summary.read_text())
+    assert result["status_counts"] == {"error": 1, "success": 1}
+    assert result["success_rate"] == 0.5
+
+    evaluator.main()
+    assert [call.kwargs["episode_id"] for call in episode.call_args_list] == [0, 1, 0]
+    assert json.loads(summary.read_text())["status_counts"] == {"success": 2}
+
+
+def test_sweep_init_failure_still_stops(evaluator, tmp_path, monkeypatch, mock_run):
+    _, init, episode = mock_run
+    init.side_effect = ValueError("invalid task config")
+    monkeypatch.setattr(sys, "argv", _args(tmp_path, "0", (3, 3, 1, 1)))
+    with pytest.raises(SystemExit) as exc:
+        evaluator.main()
+    assert exc.value.code == 1
+    episode.assert_not_called()
+
+
+def test_standalone_episode_error_still_fails(evaluator, tmp_path, monkeypatch, mock_run):
+    _, _, episode = mock_run
+    episode.return_value["status"] = "error"
+    args = _args(tmp_path, "single", (3, 3, 1, 1))
+    monkeypatch.setattr(sys, "argv", args[:args.index("--view-sweep")])
+    with pytest.raises(SystemExit) as exc:
+        evaluator.main()
+    assert exc.value.code == 1
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_sweep_reuses_one_plan_and_saves_effective_configs(evaluator, tmp_path, monkeypatch, mock_run, explicit):
+    ev = evaluator
+    base, init, episode = mock_run
     root = tmp_path / "test"
+    flags = ["--explicit-init-roles"] if explicit else []
     monkeypatch.setenv("VIEW_PLAN", "a0 2 2 1 1\na1 2 0 1 1\na2 0 2 1 1\n")
     for group, counts in [("A0", (2, 2, 1, 1)), ("a1", (2, 0, 1, 1)), ("a2", (0, 2, 1, 1))]:
-        monkeypatch.setattr(sys, "argv", _args(tmp_path, group, counts))
+        monkeypatch.setattr(sys, "argv", _args(tmp_path, group, counts) + flags)
         ev.main()
         plan = json.loads((root / "experiment_config.json").read_text(encoding="utf-8"))
         assert plan["groups"] == {
@@ -67,27 +119,70 @@ def test_sweep_reuses_one_plan_and_saves_effective_configs(evaluator, tmp_path, 
         monkeypatch.delenv("VIEW_PLAN", raising=False)
         stored = json.loads((root / group.lower() / "task_configs/BinFill.json").read_text(encoding="utf-8"))
         assert stored == episode.call_args.kwargs["task_config"]
-        assert stored["vlm_prompts"] == base["vlm_prompts"]
+        assert plan["explicit_init_roles"] is explicit
+        assert stored["vlm_prompts"]["first_planning"] == base["vlm_prompts"]["first_planning"]
+        if explicit:
+            assert "Initial wrist view" in stored["vlm_prompts"]["followup_planning"]["system_prompt"]
+        else:
+            assert stored["vlm_prompts"] == base["vlm_prompts"]
         params = stored["verification"]
         assert tuple(params[key] for key in ("k_overall", "k_wrist", "init_overall", "init_wrist")) == counts
         assert params["k"] == max(counts[:2])
         assert params["k_includes_current"] is plan["k_includes_current"] is True
         assert params["separate_grasp_grounding"] == (counts[0] == 0)
     assert init.call_count == 1
+    assert init.call_args.kwargs["explicit_init_roles"] is explicit
     assert {p.name for p in root.iterdir() if p.is_dir()} == {"a0", "a1", "a2"}
     assert json.loads((root / "base_BinFill.json").read_text(encoding="utf-8")) == base
     ev.main()
     assert episode.call_count == 3  # matching resume skips completed episodes
-    monkeypatch.setattr(sys, "argv", _args(tmp_path, "a1", (1, 3, 0, 1)))
+    opposite = [] if explicit else ["--explicit-init-roles"]
+    monkeypatch.setattr(sys, "argv", _args(tmp_path, "a1", (2, 0, 1, 1)) + opposite)
+    with pytest.raises(RuntimeError, match="experiment_config.json"):
+        ev.main()
+    monkeypatch.setattr(sys, "argv", _args(tmp_path, "a1", (1, 3, 0, 1)) + flags)
     with pytest.raises(RuntimeError, match="resume configuration"):
         ev.main()
     plan.pop("k_includes_current")
     ev._write_json(root / "experiment_config.json", plan)
+    monkeypatch.setattr(sys, "argv", _args(tmp_path, "a1", (2, 0, 1, 1)) + flags)
     monkeypatch.setattr(sys, "argv", _args(tmp_path, "a0", (2, 2, 1, 1)))
     with pytest.raises(RuntimeError, match="experiment_config.json"):
         ev.main()
 
 
+def test_init_role_exemplar_is_selected_and_specialized(evaluator, tmp_path):
+    ev = evaluator
+    requested = []
+
+    def infer(messages, validate):
+        if not requested:
+            requested.append("task_goal_only")
+            validate({"read_example": {"ids": requested}}, 1)
+        else:
+            result = messages[-1]["content"].split("\n", 1)[1].split("\n\n", 1)[0]
+            validate(json.loads(result)["task_goal_only"], 1)
+
+    base = ev.run_init_planning(
+        task_name="BinFill", output_path=tmp_path / "base.json", use_examples=True,
+        example_mode="on_demand", explicit_init_roles=True, verification_k=3,
+        verification_interval=16, infer_round=infer,
+    )
+    expected = _base_config(ev)
+    expected["vlm_prompts"]["followup_planning"]["system_prompt"] += "\n\n" + ev._init_observation_roles(
+        {"init_overall": 1, "init_wrist": 1}
+    )
+    assert base == expected
+    single = ev._sweep_task_config(base, {
+        "explicit_init_roles": True, "verification": {"init_overall": 1, "init_wrist": 0},
+    })
+    prompt = single["vlm_prompts"]["followup_planning"]["system_prompt"]
+    assert prompt.count("Initial overall view:") == 1
+    assert "Initial wrist view:" not in prompt
+    assert base == expected
+
+
+@pytest.mark.parametrize("explicit", [False, True])
 @pytest.mark.parametrize("counts,steps,expected", [
     ((3, 3, 1, 1), 65, [0, 100, 48, 148, 64, 164, 65, 165]),
     ((3, 3, 1, 1), 64, [0, 100, 32, 132, 48, 148, 64, 164]),
@@ -105,11 +200,12 @@ def test_sweep_reuses_one_plan_and_saves_effective_configs(evaluator, tmp_path, 
     ((2, 2, 1, 1), 17, [0, 100, 16, 116, 17, 117]),
     ((4, 4, 1, 1), 16, [0, 100, 16, 116]),
 ])
-def test_camera_pixels_in_http_request(evaluator, tmp_path, monkeypatch, counts, steps, expected):
+def test_camera_pixels_in_http_request(evaluator, tmp_path, monkeypatch, counts, steps, expected, explicit):
     ev = evaluator
     monkeypatch.setattr(sys, "argv", _args(tmp_path, "case", counts))
     config = _base_config(ev)
-    params = config["verification"] = ev._sweep_verification(ev.parse_args())
+    params = ev._sweep_verification(ev.parse_args())
+    config = ev._sweep_task_config(config, {"verification": params, "explicit_init_roles": explicit})
 
     def pair(step):
         return tuple(np.full((4, 4, 3), step + offset, np.uint8) for offset in (0, 100))
@@ -151,6 +247,10 @@ def test_camera_pixels_in_http_request(evaluator, tmp_path, monkeypatch, counts,
         response.read.return_value = b'{"choices":[{"message":{"content":"{}"}}]}'
         client.infer_json(messages=messages, images=images, planning_phase="in_task_planning")
         payload = json.loads(send.call_args.args[0].data)
+    system = payload["messages"][0]["content"]
+    assert ("Initial overall view:" in system) == (explicit and bool(counts[2]))
+    assert ("Initial wrist view:" in system) == (explicit and bool(counts[3]))
+    assert ("No pre-action image is supplied" in system) == (explicit and not any(counts[2:]))
     parts = payload["messages"][-1]["content"]
     if not expected:
         assert isinstance(parts, str) and "<image>" not in parts

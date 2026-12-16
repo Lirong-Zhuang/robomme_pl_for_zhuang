@@ -20,6 +20,17 @@ from harness.task_memory import TaskMemory
 
 
 class DirectInitPlanningPromptTests(unittest.TestCase):
+    def test_explicit_init_roles_switches_the_embedded_goal_only_example(self) -> None:
+        for enabled in (True, False):
+            messages, _ = build_init_planning_messages(
+                task_name="BinFill", output_path=Path("unused.json"), example_mode="embedded",
+                explicit_init_roles=enabled,
+            )
+            user = messages[1]["content"]
+            self.assertEqual("task_goal_only_init_roles.json" in user, enabled)
+            self.assertEqual("task_goal_only.json" in user, not enabled)
+            self.assertEqual("Initial wrist view:" in user, enabled)
+
     def test_missing_grounding_heading_is_rendered_from_catalog_at_runtime(self) -> None:
         resources = Path(__file__).resolve().parents[1] / "resources"
         catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())

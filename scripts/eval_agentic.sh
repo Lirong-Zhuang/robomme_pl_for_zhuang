@@ -75,6 +75,11 @@ if [[ -n "${VIEW_SWEEP:-}" ]]; then
         --k-overall "${K_OVERALL:?}" --k-wrist "${K_WRIST:?}"
         --init-overall "${INIT_OVERALL:?}" --init-wrist "${INIT_WRIST:?}"
     )
+    case "${EXPLICIT_INIT_ROLES:-false}" in
+        true) experiment_args+=(--explicit-init-roles) ;;
+        false) ;;
+        *) echo "ERROR: EXPLICIT_INIT_ROLES must be true or false" >&2; exit 2 ;;
+    esac
 fi
 if [[ ${1:-} == --dry-run ]]; then
     echo "Result directory: $RESULT_DIR"

@@ -211,6 +211,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--k-wrist", type=int, help="Wrist window size including current, excluding start")
     parser.add_argument("--init-overall", type=int, choices=(0, 1))
     parser.add_argument("--init-wrist", type=int, choices=(0, 1))
+    parser.add_argument(
+        "--explicit-init-roles", action="store_true",
+        help="Use the init-role exemplar and describe the selected pre-action cameras in follow-up prompts",
+    )
     parser.add_argument("--planner-attempts", type=int, default=3)
     parser.add_argument("--save-dir", type=Path, default=Path("runs/evaluation/agentic"))
     parser.add_argument("--run-name", type=_safe_name, default="agentic.1")
@@ -229,6 +233,8 @@ def parse_args() -> argparse.Namespace:
         help="read examples on model request or embed the original v1 candidate set",
     )
     args = parser.parse_args()
+    if args.explicit_init_roles and not args.view_sweep:
+        parser.error("--explicit-init-roles requires --view-sweep")
     budget = (args.k_overall, args.k_wrist, args.init_overall, args.init_wrist)
     if args.view_sweep or any(value is not None for value in budget):
         if not args.view_sweep or any(value is None or value < 0 for value in budget):
@@ -258,6 +264,45 @@ def _sweep_verification(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _init_observation_roles(verification: Mapping[str, Any]) -> str:
+    roles = []
+    if verification["init_overall"]:
+        roles.append(
+            "- Initial overall view: use the scene layout, object positions and spatial "
+            "relationships as a reference for changes during the action."
+        )
+    if verification["init_wrist"]:
+        roles.append(
+            "- Initial wrist view: compare the starting gripper-object relationship with later "
+            "evidence. The wrist camera moves with the arm. Apparent motion in this view alone "
+            "does not establish object motion or a successful grasp."
+        )
+    if not roles:
+        return "No pre-action image is supplied. Do not infer the starting state."
+    return "\n".join([
+        "Pre-action camera roles",
+        "You receive " + ("two images" if len(roles) == 2 else "one image")
+        + " from immediately before this action. Compare with process and final "
+        "observations. The pre-action state is never the current state.",
+        *roles,
+    ])
+
+
+def _sweep_task_config(base: dict[str, Any], run: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep the shared Init output unchanged across groups, including on resume."""
+    config = {**base, "verification": run["verification"]}
+    if run.get("explicit_init_roles"):
+        prompts = base["vlm_prompts"]
+        followup = dict(prompts["followup_planning"])
+        # Init can reproduce the exemplar verbatim. Replace its two-camera block
+        # before specializing the shared config for this group's attachments.
+        example_roles = _init_observation_roles({"init_overall": 1, "init_wrist": 1})
+        shared = followup["system_prompt"].replace(example_roles, "").rstrip()
+        followup["system_prompt"] = shared + "\n\n" + _init_observation_roles(config["verification"])
+        config["vlm_prompts"] = {**prompts, "followup_planning": followup}
+    return config
+
+
 def _record_view_plan(directory: Path, group: str, config: Mapping[str, Any]) -> None:
     """List all selected groups on the first launch, preserving earlier subsets on resume."""
     path = directory / "experiment_config.json"
@@ -281,10 +326,12 @@ def _record_view_plan(directory: Path, group: str, config: Mapping[str, Any]) ->
         "first_planning_views": ["overall", "wrist"],
         "zero_k_disables_current": True,
         "max_initial_observations": config["max_initial_observations"],
+        "explicit_init_roles": config["explicit_init_roles"],
     }
     if path.exists():
         previous = json.loads(path.read_text(encoding="utf-8"))
         saved = previous.pop("groups")
+        previous.setdefault("explicit_init_roles", False)
         if previous != settings or any(saved[key] != groups[key] for key in saved.keys() & groups.keys()):
             raise RuntimeError("resume configuration differs from experiment_config.json; change EXPERIMENT")
         groups = {**saved, **groups}
@@ -1393,6 +1440,7 @@ def _generate_task_config(
     verification_k: int,
     verification_interval: int,
     attempt_log_path: Path,
+    explicit_init_roles: bool = False,
 ) -> dict[str, Any]:
     effective_mode = example_mode if use_examples else "disabled"
     attempt_trace: dict[str, Any] = {
@@ -1400,6 +1448,7 @@ def _generate_task_config(
         "planning_phase": "init_planning",
         "init_prompt_version": init_prompt_version(effective_mode),
         "example_mode": effective_mode,
+        "explicit_init_roles": explicit_init_roles,
         "attempts": [],
     }
     round_number = 0
@@ -1439,6 +1488,7 @@ def _generate_task_config(
         output_path=output_path,
         use_examples=use_examples,
         example_mode=example_mode,
+        explicit_init_roles=explicit_init_roles,
         verification_k=verification_k,
         verification_interval=verification_interval,
         infer_round=infer_round,
@@ -2349,6 +2399,7 @@ def main() -> None:
         verification = _sweep_verification(args)
         requested_config.update(
             view_sweep=args.view_sweep,
+            explicit_init_roles=args.explicit_init_roles,
             verification=verification,
             history_size=verification["k"],
             max_initial_observations=args.max_initial_observations,
@@ -2357,6 +2408,9 @@ def main() -> None:
     if run_config_path.exists() and not args.overwrite:
         existing_config = json.loads(run_config_path.read_text(encoding="utf-8"))
         config_was_migrated = False
+        if args.view_sweep and "explicit_init_roles" not in existing_config:
+            existing_config["explicit_init_roles"] = False
+            config_was_migrated = True
         if "task_config_example_mode" not in existing_config:
             existing_config["task_config_example_mode"] = (
                 "embedded" if existing_config.get("use_task_config_examples", True) else "disabled"
@@ -2447,6 +2501,7 @@ def main() -> None:
                         client=client,
                         use_examples=args.use_task_config_examples,
                         example_mode=args.task_config_example_mode,
+                        explicit_init_roles=args.explicit_init_roles,
                         attempts=args.planner_attempts,
                         verification_k=args.history_size,
                         verification_interval=args.history_stride,
@@ -2455,7 +2510,7 @@ def main() -> None:
                     _status(f"[agentic] {task}: init planning finished")
                 if args.view_sweep:
                     effective_path = run_dir / "task_configs" / f"{task}.json"
-                    task_config = {**task_config, "verification": requested_config["verification"]}
+                    task_config = _sweep_task_config(task_config, requested_config)
                     if effective_path.exists() and json.loads(effective_path.read_text(encoding="utf-8")) != task_config:
                         raise ValueError("sweep base or effective task config changed; choose a fresh experiment name")
                     _write_json(effective_path, task_config)
@@ -2547,6 +2602,8 @@ def main() -> None:
         "task_config_example_mode": example_mode,
         "init_failures": init_failures,
     }
+    if args.view_sweep:
+        summary["explicit_init_roles"] = args.explicit_init_roles
     _write_json(run_dir / "summary.json", summary)
     client.close()
     error_count = success_metrics["status_counts"].get("error", 0)
@@ -2554,6 +2611,14 @@ def main() -> None:
         f"[agentic] evaluation complete: {success_metrics['successes']}/{len(records)} successful, "
         f"{error_count} errors"
     )
+    # A recorded episode error is a result for this view group. Let the
+    # launcher run the remaining groups, but keep setup failures fatal.
+    if args.view_sweep and error_count and not init_failures:
+        _status(
+            f"[agentic] WARNING: {args.view_sweep}/{args.run_name} recorded "
+            f"{error_count} episode error(s). See {run_dir / 'summary.json'}"
+        )
+        return
     if error_count or init_failures:
         _status(
             f"[agentic] evaluation failed: {error_count} episode error(s); "

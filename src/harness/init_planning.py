@@ -36,6 +36,7 @@ EXAMPLES_INDEX_PATH = (
     / "README.md"
 )
 EXAMPLE_SELECTION_INDEX_PATH = EXAMPLES_INDEX_PATH.with_name("task_config_exemplar_index.md")
+INIT_ROLES_EXAMPLE = "task_goal_only_init_roles.json"
 EXAMPLE_FILENAMES = {
     "task_goal_only": "task_goal_only.json",
     "video_list": "task_goal_plus_video_subgoal_list.json",
@@ -161,6 +162,7 @@ def build_init_planning_messages(
     output_path: Path,
     use_examples: bool = True,
     example_mode: str = "on_demand",
+    explicit_init_roles: bool = False,
     verification_k: int = 3,
     verification_interval: int = 16,
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
@@ -196,6 +198,8 @@ def build_init_planning_messages(
         resources.extend(("\n", index_path.read_text(encoding="utf-8")))
     elif use_examples:
         index_text = EXAMPLES_INDEX_PATH.read_text(encoding="utf-8")
+        if explicit_init_roles:
+            index_text = index_text.replace(EXAMPLE_FILENAMES["task_goal_only"], INIT_ROLES_EXAMPLE)
         resources.extend(
             (
                 f"\n<read_result path={json.dumps(str(EXAMPLES_INDEX_PATH.resolve()))}>",
@@ -204,6 +208,8 @@ def build_init_planning_messages(
             )
         )
         for path in task_config_example_paths(task_name):
+            if explicit_init_roles and path.name == EXAMPLE_FILENAMES["task_goal_only"]:
+                path = path.with_name(INIT_ROLES_EXAMPLE)
             if path.name not in index_text:
                 raise ValueError(f"profile index does not list {path.name}")
             resources.extend(
@@ -216,6 +222,12 @@ def build_init_planning_messages(
                 )
             )
     messages[1]["content"] += "\n".join(resources)
+    if explicit_init_roles:
+        messages[1]["content"] += (
+            "\n\nPre-action cameras vary by experiment group. The harness will supply the exact "
+            "camera roles in followup_planning. Keep the shared prompt camera-neutral and do "
+            "not assume that any particular pre-action image is available."
+        )
     if allowed := TASK_ACTIONS.get(task_name.casefold()):
         messages[1]["content"] += (
             "\n\nExecutable actions for the current simulator task: "
@@ -257,6 +269,7 @@ def run_init_planning(
     output_path: Path,
     use_examples: bool,
     example_mode: str,
+    explicit_init_roles: bool = False,
     verification_k: int,
     verification_interval: int,
     infer_round: Callable[[list[dict[str, str]], Callable[[dict[str, Any], int], None]], None],
@@ -268,10 +281,14 @@ def run_init_planning(
         output_path=output_path,
         use_examples=use_examples,
         example_mode=example_mode,
+        explicit_init_roles=explicit_init_roles,
         verification_k=verification_k,
         verification_interval=verification_interval,
     )
     can_read_examples = use_examples and example_mode == "on_demand"
+    filenames = dict(EXAMPLE_FILENAMES)
+    if explicit_init_roles:
+        filenames["task_goal_only"] = INIT_ROLES_EXAMPLE
     read_ids: set[str] = set()
     while True:
         config: dict[str, Any] | None = None
@@ -284,7 +301,7 @@ def run_init_planning(
                     raise ValueError("read_example is unavailable in this mode; return the final config")
                 ids = _read_example_ids(value, read_ids)
                 results = {
-                    example_id: _load_json(EXAMPLE_SELECTION_INDEX_PATH.parent / EXAMPLE_FILENAMES[example_id])
+                    example_id: _load_json(EXAMPLE_SELECTION_INDEX_PATH.parent / filenames[example_id])
                     for example_id in ids
                 }
             else:
