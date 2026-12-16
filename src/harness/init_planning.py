@@ -36,7 +36,6 @@ EXAMPLES_INDEX_PATH = (
     / "README.md"
 )
 EXAMPLE_SELECTION_INDEX_PATH = EXAMPLES_INDEX_PATH.with_name("task_config_exemplar_index.md")
-INIT_ROLES_EXAMPLE = "task_goal_only_init_roles.json"
 EXAMPLE_FILENAMES = {
     "task_goal_only": "task_goal_only.json",
     "video_list": "task_goal_plus_video_subgoal_list.json",
@@ -162,7 +161,6 @@ def build_init_planning_messages(
     output_path: Path,
     use_examples: bool = True,
     example_mode: str = "on_demand",
-    explicit_init_roles: bool = False,
     verification_k: int = 3,
     verification_interval: int = 16,
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
@@ -198,8 +196,6 @@ def build_init_planning_messages(
         resources.extend(("\n", index_path.read_text(encoding="utf-8")))
     elif use_examples:
         index_text = EXAMPLES_INDEX_PATH.read_text(encoding="utf-8")
-        if explicit_init_roles:
-            index_text = index_text.replace(EXAMPLE_FILENAMES["task_goal_only"], INIT_ROLES_EXAMPLE)
         resources.extend(
             (
                 f"\n<read_result path={json.dumps(str(EXAMPLES_INDEX_PATH.resolve()))}>",
@@ -208,8 +204,6 @@ def build_init_planning_messages(
             )
         )
         for path in task_config_example_paths(task_name):
-            if explicit_init_roles and path.name == EXAMPLE_FILENAMES["task_goal_only"]:
-                path = path.with_name(INIT_ROLES_EXAMPLE)
             if path.name not in index_text:
                 raise ValueError(f"profile index does not list {path.name}")
             resources.extend(
@@ -222,12 +216,6 @@ def build_init_planning_messages(
                 )
             )
     messages[1]["content"] += "\n".join(resources)
-    if explicit_init_roles:
-        messages[1]["content"] += (
-            "\n\nPre-action cameras vary by experiment group. The harness will supply the exact "
-            "camera roles in followup_planning. Keep the shared prompt camera-neutral and do "
-            "not assume that any particular pre-action image is available."
-        )
     if allowed := TASK_ACTIONS.get(task_name.casefold()):
         messages[1]["content"] += (
             "\n\nExecutable actions for the current simulator task: "
@@ -269,7 +257,6 @@ def run_init_planning(
     output_path: Path,
     use_examples: bool,
     example_mode: str,
-    explicit_init_roles: bool = False,
     verification_k: int,
     verification_interval: int,
     infer_round: Callable[[list[dict[str, str]], Callable[[dict[str, Any], int], None]], None],
@@ -281,14 +268,10 @@ def run_init_planning(
         output_path=output_path,
         use_examples=use_examples,
         example_mode=example_mode,
-        explicit_init_roles=explicit_init_roles,
         verification_k=verification_k,
         verification_interval=verification_interval,
     )
     can_read_examples = use_examples and example_mode == "on_demand"
-    filenames = dict(EXAMPLE_FILENAMES)
-    if explicit_init_roles:
-        filenames["task_goal_only"] = INIT_ROLES_EXAMPLE
     read_ids: set[str] = set()
     while True:
         config: dict[str, Any] | None = None
@@ -301,7 +284,7 @@ def run_init_planning(
                     raise ValueError("read_example is unavailable in this mode; return the final config")
                 ids = _read_example_ids(value, read_ids)
                 results = {
-                    example_id: _load_json(EXAMPLE_SELECTION_INDEX_PATH.parent / filenames[example_id])
+                    example_id: _load_json(EXAMPLE_SELECTION_INDEX_PATH.parent / EXAMPLE_FILENAMES[example_id])
                     for example_id in ids
                 }
             else:
@@ -486,31 +469,13 @@ def validate_task_config(
         raise ValueError("verification must be an object")
     if verification.get("interval_unit") != "frame":
         raise ValueError("verification interval_unit must be frame")
+    if type(verification.get("k")) is not int or verification["k"] < 1:
+        raise ValueError("verification.k must be a positive integer")
     if type(verification.get("interval")) is not int or verification["interval"] < 1:
         raise ValueError("verification.interval must be a positive integer")
     views = verification.get("views", ["overall"])
-    if "k_overall" in verification or "k_wrist" in verification:
-        cameras = ("overall", "wrist")
-        limits = {view: verification.get(f"k_{view}") for view in cameras}
-        if any(type(k) is not int or k < 0 for k in limits.values()):
-            raise ValueError("per-camera k values must be non-negative integers")
-        for view in cameras:
-            flag = verification.get(f"init_{view}")
-            if type(flag) is not int or flag not in (0, 1):
-                raise ValueError(f"verification.init_{view} must be 0 or 1")
-        if (
-            type(verification.get("k")) is not int
-            or verification["k"] != max(limits.values())
-            or verification.get("k_includes_current") is not True
-            or verification.get("separate_grasp_grounding") is not (limits["overall"] == 0)
-            or views != [view for view in cameras if limits[view] > 0]
-        ):
-            raise ValueError("verification window or grounding disagrees with per-camera k")
-    else:
-        if type(verification.get("k")) is not int or verification["k"] < 1:
-            raise ValueError("verification.k must be a positive integer")
-        if not isinstance(views, list) or sorted(views, key=str) not in (["overall"], ["overall", "wrist"]):
-            raise ValueError("verification.views must contain overall and optionally wrist")
+    if not isinstance(views, list) or sorted(views, key=str) not in (["overall"], ["overall", "wrist"]):
+        raise ValueError("verification.views must contain overall and optionally wrist")
     prompts = config.get("vlm_prompts")
     if not isinstance(prompts, Mapping) or set(prompts) != {
         "first_planning",

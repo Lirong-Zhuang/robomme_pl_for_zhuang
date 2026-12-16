@@ -25,13 +25,13 @@ def evaluator():
     return eval_agentic
 
 
-def _args(tmp_path, group, counts):
+def _args(tmp_path, group, *overrides, shared=True):
+    root = tmp_path / "test"
     return [
         "eval_agentic.py", "--vlm-port", "8000", "--vlm-model", "test", "--vlm-model-path", "test",
-        "--pre-eval-gpu-snapshot", str(tmp_path / "gpu.json"), "--save-dir", str(tmp_path),
-        "--run-name", group, "--num-episodes", "1", "--view-sweep", "test",
-        "--k-overall", str(counts[0]), "--k-wrist", str(counts[1]),
-        "--init-overall", str(counts[2]), "--init-wrist", str(counts[3]),
+        "--pre-eval-gpu-snapshot", str(tmp_path / "gpu.json"), "--save-dir", str(root),
+        "--run-name", group, "--num-episodes", "1",
+        *(["--shared-init-dir", str(root)] if shared else []), *overrides,
     ]
 
 
@@ -54,13 +54,12 @@ def mock_run(evaluator, tmp_path, monkeypatch):
     ev.F2GClient.return_value.health.return_value = {}
     episode = mock.Mock(return_value={"task": "BinFill", "status": "success", "repeat_id": 1, "episode_id": 0})
     monkeypatch.setattr(ev, "run_episode", episode)
-    monkeypatch.delenv("VIEW_PLAN", raising=False)
     return base, init, episode
 
 
-def test_sweep_keeps_episode_errors_and_retries_only_those_on_resume(evaluator, tmp_path, monkeypatch, mock_run):
+def test_eval_keeps_episode_errors_and_retries_only_those_on_resume(evaluator, tmp_path, monkeypatch, mock_run):
     _, _, episode = mock_run
-    args = _args(tmp_path, "0", (3, 3, 1, 1))
+    args = _args(tmp_path, "0")
     args[args.index("--num-episodes") + 1] = "2"
     monkeypatch.setattr(sys, "argv", args)
     success = episode.return_value
@@ -69,7 +68,9 @@ def test_sweep_keeps_episode_errors_and_retries_only_those_on_resume(evaluator, 
         {**success, "episode_id": 1},
         success,
     ]
-    evaluator.main()
+    with pytest.raises(SystemExit) as exc:
+        evaluator.main()
+    assert exc.value.code == 1
     summary = tmp_path / "test/0/summary.json"
     result = json.loads(summary.read_text())
     assert result["status_counts"] == {"error": 1, "success": 1}
@@ -80,10 +81,10 @@ def test_sweep_keeps_episode_errors_and_retries_only_those_on_resume(evaluator, 
     assert json.loads(summary.read_text())["status_counts"] == {"success": 2}
 
 
-def test_sweep_init_failure_still_stops(evaluator, tmp_path, monkeypatch, mock_run):
+def test_shared_init_failure_still_stops(evaluator, tmp_path, monkeypatch, mock_run):
     _, init, episode = mock_run
     init.side_effect = ValueError("invalid task config")
-    monkeypatch.setattr(sys, "argv", _args(tmp_path, "0", (3, 3, 1, 1)))
+    monkeypatch.setattr(sys, "argv", _args(tmp_path, "0"))
     with pytest.raises(SystemExit) as exc:
         evaluator.main()
     assert exc.value.code == 1
@@ -93,97 +94,104 @@ def test_sweep_init_failure_still_stops(evaluator, tmp_path, monkeypatch, mock_r
 def test_standalone_episode_error_still_fails(evaluator, tmp_path, monkeypatch, mock_run):
     _, _, episode = mock_run
     episode.return_value["status"] = "error"
-    args = _args(tmp_path, "single", (3, 3, 1, 1))
-    monkeypatch.setattr(sys, "argv", args[:args.index("--view-sweep")])
+    monkeypatch.setattr(sys, "argv", _args(tmp_path, "single", shared=False))
     with pytest.raises(SystemExit) as exc:
         evaluator.main()
     assert exc.value.code == 1
 
 
-@pytest.mark.parametrize("explicit", [False, True])
-def test_sweep_reuses_one_plan_and_saves_effective_configs(evaluator, tmp_path, monkeypatch, mock_run, explicit):
-    ev = evaluator
+def test_baseline_matches_standalone_and_all_groups_share_the_plan(evaluator, tmp_path, monkeypatch, mock_run):
     base, init, episode = mock_run
     root = tmp_path / "test"
-    flags = ["--explicit-init-roles"] if explicit else []
-    monkeypatch.setenv("VIEW_PLAN", "a0 2 2 1 1\na1 2 0 1 1\na2 0 2 1 1\n")
-    for group, counts in [("A0", (2, 2, 1, 1)), ("a1", (2, 0, 1, 1)), ("a2", (0, 2, 1, 1))]:
-        monkeypatch.setattr(sys, "argv", _args(tmp_path, group, counts) + flags)
-        ev.main()
-        plan = json.loads((root / "experiment_config.json").read_text(encoding="utf-8"))
-        assert plan["groups"] == {
-            "a0": {"k_overall": 2, "k_wrist": 2, "init_overall": 1, "init_wrist": 1},
-            "a1": {"k_overall": 2, "k_wrist": 0, "init_overall": 1, "init_wrist": 1},
-            "a2": {"k_overall": 0, "k_wrist": 2, "init_overall": 1, "init_wrist": 1},
-        }
-        monkeypatch.delenv("VIEW_PLAN", raising=False)
-        stored = json.loads((root / group.lower() / "task_configs/BinFill.json").read_text(encoding="utf-8"))
-        assert stored == episode.call_args.kwargs["task_config"]
-        assert plan["explicit_init_roles"] is explicit
-        assert stored["vlm_prompts"]["first_planning"] == base["vlm_prompts"]["first_planning"]
-        if explicit:
-            assert "Initial wrist view" in stored["vlm_prompts"]["followup_planning"]["system_prompt"]
-        else:
-            assert stored["vlm_prompts"] == base["vlm_prompts"]
-        params = stored["verification"]
-        assert tuple(params[key] for key in ("k_overall", "k_wrist", "init_overall", "init_wrist")) == counts
-        assert params["k"] == max(counts[:2])
-        assert params["k_includes_current"] is plan["k_includes_current"] is True
-        assert params["separate_grasp_grounding"] == (counts[0] == 0)
-    assert init.call_count == 1
-    assert init.call_args.kwargs["explicit_init_roles"] is explicit
-    assert {p.name for p in root.iterdir() if p.is_dir()} == {"a0", "a1", "a2"}
-    assert json.loads((root / "base_BinFill.json").read_text(encoding="utf-8")) == base
-    ev.main()
-    assert episode.call_count == 3  # matching resume skips completed episodes
-    opposite = [] if explicit else ["--explicit-init-roles"]
-    monkeypatch.setattr(sys, "argv", _args(tmp_path, "a1", (2, 0, 1, 1)) + opposite)
+
+    def run(group, *opts, shared=True):
+        monkeypatch.setattr(sys, "argv", _args(tmp_path, group, *opts, shared=shared))
+        evaluator.main()
+        kwargs = episode.call_args.kwargs
+        assert kwargs["task_config"] == base
+        assert json.loads((root / group / "task_configs/BinFill.json").read_text()) == base
+        settings = json.loads((root / group / "verification/BinFill.json").read_text())
+        assert settings == kwargs["verification"]
+        return settings
+
+    standalone = run("single", shared=False)
+    assert run("0") == standalone
+    assert (standalone["init_overall"], standalone["init_wrist"]) == (1, 0)
+    assert (standalone["k_overall"], standalone["k_wrist"]) == (3, 3)
+    assert run("d1", "--init-wrist", "1") == {**standalone, "init_wrist": 1}
+    assert run("b1", "--k-wrist", "2") == {**standalone, "k_wrist": 2}
+    assert run("c3", "--k-overall", "0")["separate_grasp_grounding"]
+    assert init.call_count == 2  # one standalone Init and one shared Init
+    assert json.loads((root / "base_BinFill.json").read_text()) == base
+    plan = json.loads((root / "experiment_config.json").read_text())
+    assert set(plan["groups"]) == {"0", "d1", "b1", "c3"}
+    run("c3", "--k-overall", "0")
+    assert episode.call_count == 5
     with pytest.raises(RuntimeError, match="experiment_config.json"):
-        ev.main()
-    monkeypatch.setattr(sys, "argv", _args(tmp_path, "a1", (1, 3, 0, 1)) + flags)
-    with pytest.raises(RuntimeError, match="resume configuration"):
-        ev.main()
-    plan.pop("k_includes_current")
-    ev._write_json(root / "experiment_config.json", plan)
-    monkeypatch.setattr(sys, "argv", _args(tmp_path, "a1", (2, 0, 1, 1)) + flags)
-    monkeypatch.setattr(sys, "argv", _args(tmp_path, "a0", (2, 2, 1, 1)))
+        run("d1", "--init-wrist", "0")
     with pytest.raises(RuntimeError, match="experiment_config.json"):
-        ev.main()
+        run("new", "--history-stride", "8")
+    (root / "base_BinFill.json").write_text("{}")
+    with pytest.raises(RuntimeError, match="shared Init plan for BinFill changed"):
+        run("d2", "--init-overall", "0", "--init-wrist", "1")
+    assert episode.call_count == 5
 
 
-def test_init_role_exemplar_is_selected_and_specialized(evaluator, tmp_path):
+def test_pre_action_cameras_only_change_baseline_and_flags(evaluator, tmp_path):
     ev = evaluator
-    requested = []
-
-    def infer(messages, validate):
-        if not requested:
-            requested.append("task_goal_only")
-            validate({"read_example": {"ids": requested}}, 1)
-        else:
-            result = messages[-1]["content"].split("\n", 1)[1].split("\n\n", 1)[0]
-            validate(json.loads(result)["task_goal_only"], 1)
-
-    base = ev.run_init_planning(
-        task_name="BinFill", output_path=tmp_path / "base.json", use_examples=True,
-        example_mode="on_demand", explicit_init_roles=True, verification_k=3,
-        verification_interval=16, infer_round=infer,
-    )
-    expected = _base_config(ev)
-    expected["vlm_prompts"]["followup_planning"]["system_prompt"] += "\n\n" + ev._init_observation_roles(
-        {"init_overall": 1, "init_wrist": 1}
-    )
-    assert base == expected
-    single = ev._sweep_task_config(base, {
-        "explicit_init_roles": True, "verification": {"init_overall": 1, "init_wrist": 0},
+    config = _base_config(ev)
+    memory = ev.TaskMemory(tmp_path / "memory", config, {s["action_name"] for s in config["subgoals"]})
+    contracts = ev.GroundingContractRegistry.from_catalog(ev.ACTION_CATALOG_PATH)
+    memory.commit_first_plan(task_goal="Fill the bin", planner_output={
+        "subgoal_sequence": [{"subgoal_key": "press_button", "subgoal": "press the button", "arguments": {}}],
+        "next_subgoal_key": "press_button", "next_subgoal": "press the button", "arguments": {},
+        "grounding": {"status": "not_required", "image_ref": None, "targets": {}},
     })
-    prompt = single["vlm_prompts"]["followup_planning"]["system_prompt"]
-    assert prompt.count("Initial overall view:") == 1
-    assert "Initial wrist view:" not in prompt
-    assert base == expected
+    pair = (np.zeros((4, 4, 3), np.uint8), np.ones((4, 4, 3), np.uint8))
+    reference = None
+    for overall, wrist in [(1, 0), (1, 1), (0, 1), (0, 0)]:
+        params = ev.followup_verification_parameters(
+            config["verification"], init_overall=overall, init_wrist=wrist,
+        )
+        samples = ev.deque([(32, pair), (48, pair), (64, pair)], maxlen=3)
+        start, recent, current = ev._save_followup_observations(tmp_path, params, pair, samples, pair, 64)
+        assert [item["action_step"] for item in recent] == [32, 48]
+        assert "action_step" not in current
+        inputs = memory.build_followup_inputs(
+            verification_parameters=params, subgoal_start_observations=start,
+            recent_observations=recent, current_observation=current,
+        )
+        messages, images = ev._build_planner_messages(
+            config, run_dir=tmp_path, prompt_name="followup_planning", inputs=inputs,
+            point_coordinate_space="normalized_1000", contracts=contracts, resolver=memory.resolver,
+        )
+        assert len(images) == 6 + overall + wrist
+        ev._check_followup_images(images, inputs, 64)
+        user = messages[1]["content"]
+        # Empty baseline and empty task history both serialize to [].
+        for field, label in (("subgoal_start_observations", "Pre-action baseline observations\n"),
+                             ("verification_parameters", "- Verification parameters: ")):
+            rendered, _ = ev._render_image_input(inputs[field], run_dir=tmp_path)
+            assert label + rendered in user
+            user = user.replace(label + rendered, label + "{" + field + "}", 1)
+        comparable = (messages[0], user, images[overall + wrist:],
+                      {k: v for k, v in params.items() if not k.startswith("init_")})
+        if reference is None:
+            reference = comparable
+        assert comparable == reference
 
 
-@pytest.mark.parametrize("explicit", [False, True])
+def test_init_defaults_are_not_forced_to_dual_view(evaluator):
+    plan = {"k": 5, "views": ["overall"], "interval": 8, "interval_unit": "frame"}
+    params = evaluator.followup_verification_parameters(plan, init_wrist=1)
+    assert params["k_overall"] == 5 and params["k_wrist"] == 0
+    assert params["views"] == ["overall"] and params["interval"] == 8
+    assert params["init_wrist"] == 1
+    assert plan["views"] == ["overall"]
+
+
 @pytest.mark.parametrize("counts,steps,expected", [
+    ((3, 3, 1, 0), 64, [0, 32, 132, 48, 148, 64, 164]),
     ((3, 3, 1, 1), 65, [0, 100, 48, 148, 64, 164, 65, 165]),
     ((3, 3, 1, 1), 64, [0, 100, 32, 132, 48, 148, 64, 164]),
     ((1, 1, 0, 0), 64, [64, 164]),
@@ -200,20 +208,21 @@ def test_init_role_exemplar_is_selected_and_specialized(evaluator, tmp_path):
     ((2, 2, 1, 1), 17, [0, 100, 16, 116, 17, 117]),
     ((4, 4, 1, 1), 16, [0, 100, 16, 116]),
 ])
-def test_camera_pixels_in_http_request(evaluator, tmp_path, monkeypatch, counts, steps, expected, explicit):
+def test_camera_pixels_in_http_request(evaluator, tmp_path, monkeypatch, counts, steps, expected):
     ev = evaluator
-    monkeypatch.setattr(sys, "argv", _args(tmp_path, "case", counts))
+    opts = ["--k-overall", str(counts[0]), "--k-wrist", str(counts[1]),
+            "--init-overall", str(counts[2]), "--init-wrist", str(counts[3])]
+    monkeypatch.setattr(sys, "argv", _args(tmp_path, "case", *opts, shared=False))
     config = _base_config(ev)
-    params = ev._sweep_verification(ev.parse_args())
-    config = ev._sweep_task_config(config, {"verification": params, "explicit_init_roles": explicit})
+    params = ev.followup_verification_parameters(config["verification"], **ev._camera_options(ev.parse_args()))
 
     def pair(step):
         return tuple(np.full((4, 4, 3), step + offset, np.uint8) for offset in (0, 100))
 
     catalog = json.loads(ev.ACTION_CATALOG_PATH.read_text(encoding="utf-8"))
     ev.validate_task_config(config, catalog, task_name="BinFill")
-    samples = list(ev.deque((pair(t) for t in range(16, steps + 1, 16)), maxlen=params["k"]))
-    start, recent, final = ev._save_sweep_observations(tmp_path, params, pair(0), samples, pair(steps), steps)
+    samples = ev.deque(((t, pair(t)) for t in range(16, steps + 1, 16)), maxlen=params["k"])
+    start, recent, final = ev._save_followup_observations(tmp_path, params, pair(0), samples, pair(steps), steps)
     paths = ev._observation_path_map([*start, *recent, final])
     assert len(paths) == counts[2] + min(counts[0], (steps - 1) // 16 + 1)
     memory = ev.TaskMemory(tmp_path / "memory", config, {s["action_name"] for s in config["subgoals"]})
@@ -231,15 +240,17 @@ def test_camera_pixels_in_http_request(evaluator, tmp_path, monkeypatch, counts,
         point_coordinate_space="pixel", contracts=ev.GroundingContractRegistry.from_catalog(ev.ACTION_CATALOG_PATH),
         resolver=memory.resolver,
     )
-    actual = ev._check_sweep_images(images, inputs, steps)
-    assert ("A separate call will locate" in messages[0]["content"]) == (counts[0] == 0)
+    actual = ev._check_followup_images(images, inputs, steps)
+    assert [r["action_step"] for r in recent] == [int(pair[0][0, 0, 0]) for _, pair in list(samples)[:-1]]
+    assert "action_step" not in final
+    assert "Observation availability overrides generic camera requirements" in messages[0]["content"]
     assert sum(actual[f"{kind}_{view}"] for view in ("overall", "wrist") for kind in ("init", "k")) == len(expected)
     for view, k in zip(("overall", "wrist"), counts[:2]):
         assert actual[f"k_{view}"] == min(k, (steps - 1) // 16 + 1)
         assert actual[f"sliding_{view}"] == actual[f"k_{view}"] - actual[f"current_{view}"]
     if images:
         with pytest.raises(RuntimeError, match="attachment mismatch"):
-            ev._check_sweep_images(images[:-1], inputs, steps)
+            ev._check_followup_images(images[:-1], inputs, steps)
     with mock.patch("harness.vlm_client.urllib.request.urlopen") as send:
         response = send.return_value.__enter__.return_value
         response.read.return_value = b'{"data":[{"id":"test"}]}'
@@ -248,9 +259,8 @@ def test_camera_pixels_in_http_request(evaluator, tmp_path, monkeypatch, counts,
         client.infer_json(messages=messages, images=images, planning_phase="in_task_planning")
         payload = json.loads(send.call_args.args[0].data)
     system = payload["messages"][0]["content"]
-    assert ("Initial overall view:" in system) == (explicit and bool(counts[2]))
-    assert ("Initial wrist view:" in system) == (explicit and bool(counts[3]))
-    assert ("No pre-action image is supplied" in system) == (explicit and not any(counts[2:]))
+    assert "Pre-action camera roles" not in system
+    assert "Initial wrist view:" not in system
     parts = payload["messages"][-1]["content"]
     if not expected:
         assert isinstance(parts, str) and "<image>" not in parts

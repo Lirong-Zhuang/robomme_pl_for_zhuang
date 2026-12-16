@@ -35,7 +35,7 @@ MAX_DECISIONS=50
 # Hard wall-clock limit for each episode, including planning, grounding,
 # execution, and verification correction calls.
 MAX_EPISODE_SECONDS=600
-HISTORY_SIZE=3
+HISTORY_SIZE="${HISTORY_SIZE:-3}"
 HISTORY_STRIDE="${HISTORY_STRIDE:-16}"
 MAX_INITIAL_OBSERVATIONS=16
 PLANNER_ATTEMPTS=3
@@ -46,44 +46,43 @@ DEPTH_SCALE=0.001
 # Change this value to 256, 512, 768, 1024, etc. before launching eval.
 GROUNDING_CAMERA_RESOLUTION="${GROUNDING_CAMERA_RESOLUTION:-768}"
 
-SAVE_DIR="runs/evaluation/agentic_v1"
+SAVE_DIR="${SAVE_DIR:-runs/evaluation/agentic_v1}"
 # Used exactly as written; no model-name suffix is added automatically.
-RUN_NAME="${RUN_NAME:-redundant_test_10_on_demand}"
+RUN_NAME="${RUN_NAME:-eval_agentic_v43}"
 RESULT_DIR="$SAVE_DIR/$RUN_NAME"
 # true deletes this run directory; false resumes non-error episode records and
 # reuses an already generated task config.
 OVERWRITE=false
 USE_TASK_CONFIG_EXAMPLES="${USE_TASK_CONFIG_EXAMPLES:-true}"
 
-experiment_args=(
+# Optional camera overrides affect only the pre-action baseline and follow-up
+# window. Unset k values follow Init. First Planning always follows Init.
+eval_args=(
     --tasks "$TASKS"
     --episode-ids "$EPISODE_IDS"
     --num-episodes "$NUM_EPISODES"
     --num-repeats "$NUM_REPEATS"
+    --history-size "$HISTORY_SIZE"
     --history-stride "$HISTORY_STRIDE"
+    --save-dir "$SAVE_DIR"
     --run-name "$RUN_NAME"
 )
-if [[ -n "${VIEW_SWEEP:-}" ]]; then
-    [[ $VIEW_SWEEP =~ ^[a-zA-Z0-9_-]+$ && $RUN_NAME =~ ^[a-zA-Z0-9_-]+$ ]] || {
-        echo "ERROR: invalid experiment or group name." >&2
-        exit 1
-    }
-    RUN_NAME="${RUN_NAME,,}"
-    RESULT_DIR="$SAVE_DIR/$VIEW_SWEEP/$RUN_NAME"
-    experiment_args+=(
-        --view-sweep "$VIEW_SWEEP"
-        --k-overall "${K_OVERALL:?}" --k-wrist "${K_WRIST:?}"
-        --init-overall "${INIT_OVERALL:?}" --init-wrist "${INIT_WRIST:?}"
-    )
-    case "${EXPLICIT_INIT_ROLES:-false}" in
-        true) experiment_args+=(--explicit-init-roles) ;;
-        false) ;;
-        *) echo "ERROR: EXPLICIT_INIT_ROLES must be true or false" >&2; exit 2 ;;
-    esac
+for key in K_OVERALL K_WRIST INIT_OVERALL INIT_WRIST; do
+    value=${!key:-}
+    [[ -n $value ]] || continue
+    if [[ ! $value =~ ^[0-9]+$ || ( $key == INIT_* && ! $value =~ ^[01]$ ) ]]; then
+        echo "ERROR: invalid camera setting $key=$value" >&2
+        exit 2
+    fi
+    option=${key,,}
+    eval_args+=("--${option//_/-}" "$value")
+done
+if [[ -n ${SHARED_INIT_DIR:-} ]]; then
+    eval_args+=(--shared-init-dir "$SHARED_INIT_DIR")
 fi
 if [[ ${1:-} == --dry-run ]]; then
     echo "Result directory: $RESULT_DIR"
-    printf '%q ' "${experiment_args[@]}"
+    printf '%q ' "${eval_args[@]}"
     printf '\n'
     exit 0
 fi
@@ -190,11 +189,6 @@ VLM_STARTUP_TIMEOUT=1800
 F2G_STARTUP_TIMEOUT=300
 
 SERVER_LOG_DIR="$SAVE_DIR/server_logs"
-if [[ -n "${VIEW_SWEEP:-}" ]]; then
-    SERVER_LOG_DIR="$RESULT_DIR/server_logs"
-    # On explicit overwrite Python replaces the group directory after the services start.
-    if [[ $OVERWRITE == true ]]; then SERVER_LOG_DIR="$SAVE_DIR/server_logs/$VIEW_SWEEP"; fi
-fi
 EVAL_PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT/third_party/robomme_benchmark/src:$REPO_ROOT/packages/openpi-client/src${PYTHONPATH:+:$PYTHONPATH}"
 F2G_ENV_PREFIX="$MAMBA_ROOT_PREFIX/envs/$F2G_MAMBA_ENV"
 CACHE_ROOT="${CACHE_ROOT:-/data/zhuanglr/cache}"
@@ -327,14 +321,12 @@ args=(
     --pre-eval-gpu-snapshot "$GPU_BASELINE_FILE"
     --depth-scale "$DEPTH_SCALE"
     --grounding-camera-resolution "$GROUNDING_CAMERA_RESOLUTION"
-    "${experiment_args[@]}"
+    "${eval_args[@]}"
     --max-steps "$MAX_STEPS"
     --max-decisions "$MAX_DECISIONS"
     --max-episode-seconds "$MAX_EPISODE_SECONDS"
-    --history-size "$HISTORY_SIZE"
     --max-initial-observations "$MAX_INITIAL_OBSERVATIONS"
     --planner-attempts "$PLANNER_ATTEMPTS"
-    --save-dir "$SAVE_DIR"
     "$overwrite_arg"
     "$examples_arg"
 )
