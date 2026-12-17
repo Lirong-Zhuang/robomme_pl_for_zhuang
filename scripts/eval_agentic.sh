@@ -20,7 +20,7 @@ cd "$REPO_ROOT"
 # Task goal + single keyframe: PickHighlight, ButtonUnmask,
 # Task goal + keyframes: ButtonUnmaskSwap,
 # Use ALL to run every RoboMME task, or provide a comma-separated subset.
-TASKS="${TASKS:-BinFill, PickXtimes, SwingXtimes}"
+TASKS="${TASKS:-BinFill, PickXtimes, SwingXtimes, PickHighlight, ButtonUnmask, ButtonUnmaskSwap}"
 
 # Exact comma-separated episode IDs override NUM_EPISODES. Leave empty to run
 # episode IDs 0..NUM_EPISODES-1.
@@ -37,6 +37,12 @@ MAX_DECISIONS=50
 MAX_EPISODE_SECONDS=600
 HISTORY_SIZE="${HISTORY_SIZE:-3}"
 HISTORY_STRIDE="${HISTORY_STRIDE:-16}"
+# Optional per-camera follow-up overrides. Empty means inherit Init's window.
+# Unlike HISTORY_SIZE, these two values are independent.
+K_OVERALL="${K_OVERALL:-}"
+K_WRIST="${K_WRIST:-}"
+INIT_OVERALL="${INIT_OVERALL:-}"
+INIT_WRIST="${INIT_WRIST:-}"
 MAX_INITIAL_OBSERVATIONS=16
 PLANNER_ATTEMPTS=3
 DEPTH_SCALE=0.001
