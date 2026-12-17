@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import json
 import os
 import shutil
@@ -124,6 +125,15 @@ def _status(message: str) -> None:
     tqdm.write(message, file=STATUS_STREAM)
 
 
+def _eval_eta(remaining: int, timed_episodes: int, elapsed: float) -> str:
+    if remaining and not timed_episodes:
+        return "ETA --:--:--"
+    seconds = round(remaining * elapsed / timed_episodes) if remaining else 0
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    return f"ETA {hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
 def _csv(value: str) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
@@ -198,6 +208,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--history-size", type=int, default=3)
     parser.add_argument("--history-stride", type=int, default=16)
     parser.add_argument("--max-initial-observations", type=int, default=16)
+    parser.add_argument(
+        "--shared-init-dir", type=Path,
+        help="Generate or reuse one validated Init plan per task across runs in this directory",
+    )
+    parser.add_argument("--k-overall", type=int, help="Overall window size including current, excluding start")
+    parser.add_argument("--k-wrist", type=int, help="Wrist window size including current, excluding start")
+    parser.add_argument("--init-overall", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--init-wrist", type=int, choices=(0, 1), default=0)
     parser.add_argument("--planner-attempts", type=int, default=3)
     parser.add_argument("--save-dir", type=Path, default=Path("runs/evaluation/agentic"))
     parser.add_argument("--run-name", type=_safe_name, default="agentic.1")
@@ -215,7 +233,47 @@ def parse_args() -> argparse.Namespace:
         default="on_demand",
         help="read examples on model request or embed the original v1 candidate set",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    for limit in (args.k_overall, args.k_wrist):
+        if limit is not None and limit < 0:
+            parser.error("camera window sizes must be non-negative")
+    return args
+
+
+def _camera_options(args: argparse.Namespace) -> dict[str, int | None]:
+    return {key: getattr(args, key) for key in ("k_overall", "k_wrist", "init_overall", "init_wrist")}
+
+
+def _record_shared_init(directory: Path, run: str, config: dict[str, Any]) -> None:
+    """Reject changes to non-camera settings when reusing one Init cache."""
+    path = directory / "experiment_config.json"
+    settings = {key: value for key, value in config.items() if key != "camera_options"}
+    groups = {}
+    hashes = {}
+    if path.exists():
+        previous = json.loads(path.read_text(encoding="utf-8"))
+        groups = previous.pop("groups")
+        hashes = previous.pop("init_sha256", {})
+        if previous != settings or groups.get(run, config["camera_options"]) != config["camera_options"]:
+            raise RuntimeError("configuration differs from experiment_config.json; choose a fresh directory")
+        for task, digest in hashes.items():
+            plan = directory / f"base_{task}.json"
+            if not plan.is_file() or hashlib.sha256(plan.read_bytes()).hexdigest() != digest:
+                raise RuntimeError(f"shared Init plan for {task} changed or is missing; choose a fresh directory")
+    groups[run] = config["camera_options"]
+    _write_json(path, {**settings, "groups": groups, "init_sha256": hashes})
+
+
+def _pin_shared_plan(path: Path, task: str) -> None:
+    manifest = path.parent / "experiment_config.json"
+    settings = json.loads(manifest.read_text(encoding="utf-8"))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    hashes = settings["init_sha256"]
+    if task not in hashes:
+        hashes[task] = digest
+        _write_json(manifest, settings)
+    elif hashes[task] != digest:
+        raise ValueError(f"shared Init plan for {task} changed during evaluation")
 
 
 def _make_env_with_grounding_camera(
@@ -404,7 +462,7 @@ def _append_vlm_developer_call(
             **first_call_config,
             "frames": {
                 "current_simulator_frame": simulator_frame,
-                "observation_ids": _observation_ids(planner_inputs),
+                "observation_ids": _observation_ids(attempt.get("image_inputs", planner_inputs)),
             },
             "prompt": _jsonable(attempt.get("messages", [])),
             "images": _jsonable(attempt.get("images", [])),
@@ -612,25 +670,22 @@ def _save_observation(
     observation_id: str,
     pair: tuple[np.ndarray, np.ndarray],
     include_wrist: bool,
+    include_overall: bool = True,
 ) -> dict[str, Any]:
     directory.mkdir(parents=True, exist_ok=True)
-    overall_path = (directory / f"{observation_id}_overall.png").resolve()
-    iio.imwrite(overall_path, pair[0])
-    result: dict[str, Any] = {
-        "observation_id": observation_id,
-        "overall": {
+    result: dict[str, Any] = {"observation_id": observation_id}
+    for view, enabled, frame in (
+        ("overall", include_overall, pair[0]),
+        ("wrist", include_wrist, pair[1]),
+    ):
+        if not enabled:
+            continue
+        path = (directory / f"{observation_id}_{view}.png").resolve()
+        iio.imwrite(path, frame)
+        result[view] = {
             "image": "<image>",
-            "image_path": str(overall_path),
-            "image_ref": observation_id,
-        },
-    }
-    if include_wrist:
-        wrist_path = (directory / f"{observation_id}_wrist.png").resolve()
-        iio.imwrite(wrist_path, pair[1])
-        result["wrist"] = {
-            "image": "<image>",
-            "image_path": str(wrist_path),
-            "image_ref": f"{observation_id}_wrist",
+            "image_path": str(path),
+            "image_ref": observation_id if view == "overall" else f"{observation_id}_wrist",
         }
     return result
 
@@ -659,6 +714,68 @@ def _save_observation_window(
             )
         )
     return result
+
+
+def _save_followup_observations(
+    directory: Path,
+    verification: Mapping[str, Any],
+    start: tuple[np.ndarray, np.ndarray],
+    samples: deque[tuple[int, tuple[np.ndarray, np.ndarray]]],
+    final: tuple[np.ndarray, np.ndarray],
+    steps: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """One bounded window for every run. Each camera keeps its most recent k steps."""
+    starts = []
+    if verification["init_overall"] or verification["init_wrist"]:
+        starts.append(_save_observation(
+            directory, observation_id="subgoal_start_front" if verification["init_overall"] else "subgoal_start",
+            pair=start, include_overall=bool(verification["init_overall"]),
+            include_wrist=bool(verification["init_wrist"]),
+        ))
+
+    # Replace an aligned sample before appending current, so an earlier step
+    # isn't evicted twice. The deque has capacity max(k_overall, k_wrist).
+    if samples and samples[-1][0] == steps:
+        samples.pop()
+    samples.append((steps, final))
+    recent = []
+    current = {}
+    for index, (step, pair) in enumerate(samples):
+        rank = len(samples) - index - 1
+        overall = rank < verification["k_overall"]
+        name = f"recent_{index}" if rank else "current"
+        item = _save_observation(
+            directory, observation_id=f"{name}_front" if overall else name,
+            pair=pair, include_overall=overall, include_wrist=rank < verification["k_wrist"],
+        )
+        if rank:
+            item["action_step"] = step
+            recent.append(item)
+        else:
+            current = item
+    return starts, recent, current
+
+
+def _check_followup_images(
+    images: list[str], inputs: Mapping[str, Any], steps: int,
+) -> dict[str, int]:
+    """Audit the actual planner attachments. Saved memory images have separate paths."""
+    config = inputs["verification_parameters"]
+    available = max(0, steps - 1) // config["interval"]
+    actual = {}
+    for view in ("overall", "wrist"):
+        k = config[f"k_{view}"]
+        for prefix, observations, expected in (
+            ("init", inputs["subgoal_start_observations"], config[f"init_{view}"]),
+            ("sliding", inputs["recent_observations"], min(max(k - 1, 0), available)),
+            ("current", [inputs["current_observation"]], int(k > 0)),
+        ):
+            paths = [item[view]["image_path"] for item in observations if view in item]
+            if len(paths) != expected or any(images.count(path) != 1 for path in paths):
+                raise RuntimeError(f"VLM attachment mismatch for {prefix}_{view}, expected {expected}")
+            actual[f"{prefix}_{view}"] = len(paths)
+        actual[f"k_{view}"] = actual[f"sliding_{view}"] + actual[f"current_{view}"]
+    return actual
 
 
 def _render_value(value: Any) -> str:
@@ -795,6 +912,7 @@ def _observation_path_map(values: list[dict[str, Any]]) -> dict[str, str]:
     return {
         item["observation_id"]: item["overall"]["image_path"]
         for item in values
+        if "overall" in item
     }
 
 
@@ -843,6 +961,7 @@ def _validate_next_grounding(
     image_shape: tuple[int, int],
     point_coordinate_space: str,
     repair: Any | None = None,
+    separate_grasp: Any | None = None,
 ) -> None:
     key = output.get("next_subgoal_key")
     if key == "STOP":
@@ -872,6 +991,15 @@ def _validate_next_grounding(
             raise ValueError("grounding.image_ref must be current_front")
         return grounding
 
+    if separate_grasp is not None:
+        # Never accept a guessed point from a request that could not see current_front.
+        contract = contracts.contract(resolved.action_name)
+        if contract["mode"] == "vlm_points":
+            output["grounding"] = separate_grasp(output, contract, validate)
+        else:
+            output["grounding"] = validate({"status": "not_required", "image_ref": None, "targets": {}})
+        return
+
     try:
         output["grounding"] = validate(output.get("grounding"))
     except (TypeError, ValueError) as error:
@@ -881,7 +1009,7 @@ def _validate_next_grounding(
         output["grounding"] = repair(output, contract, validate, error)
 
 
-def _grasp_repair(
+def _grasp_request(
     client: AgenticVLMClient,
     inputs: Mapping[str, Any],
     coordinate_space: str,
@@ -889,22 +1017,28 @@ def _grasp_repair(
     record_attempt: Any,
     *,
     run_dir: Path,
+    separate_front: Any | None = None,
 ) -> Any:
     used = False
 
-    def repair(output: dict[str, Any], contract: Mapping[str, Any], validate: Any, error: Exception) -> dict[str, Any]:
+    def request(
+        output: dict[str, Any], contract: Mapping[str, Any], validate: Any, error: Exception | None = None,
+    ) -> dict[str, Any]:
         nonlocal used
-        if used:
+        if used and error is not None:
             raise error
         used = True
-        context = {
-            key: inputs[key]
-            for key in (
-                "task_goal", "current_observations", "subgoal_start_observations", "recent_observations",
-                "current_observation", "saved_keyframe", "retained_keyframes", "video_subgoal_list",
-            )
-            if key in inputs
-        }
+        if separate_front is not None:
+            context = {"task_goal": inputs["task_goal"], "current_observation": separate_front()}
+        else:
+            context = {
+                key: inputs[key]
+                for key in (
+                    "task_goal", "current_observations", "subgoal_start_observations", "recent_observations",
+                    "current_observation", "saved_keyframe", "retained_keyframes", "video_subgoal_list",
+                )
+                if key in inputs
+            }
         rendered_context, images = _render_image_input(context, run_dir=run_dir)
         messages = [
             {"role": "system", "content": (
@@ -930,14 +1064,15 @@ def _grasp_repair(
             raise
         finally:
             record_attempt({
-                "phase": "grasp_repair",
+                "phase": "grasp_grounding" if separate_front is not None else "grasp_repair",
+                "image_inputs": context,
                 "messages": messages, "images": images, "raw_response": raw,
                 "output": {"next_subgoal": output["next_subgoal"], "grounding": grounding},
                 "vlm_latency_ms": latency, "request_to_json_ms": request_latency,
                 "validation_error": validation_error,
             })
 
-    return repair
+    return request
 
 
 def _canonicalize_planner_subgoals(
@@ -1417,6 +1552,7 @@ def run_episode(
     repeat_id: int,
     args: argparse.Namespace,
     task_config: dict[str, Any],
+    verification: dict[str, Any],
     client: AgenticVLMClient,
     run_dir: Path,
 ) -> dict[str, Any]:
@@ -1495,8 +1631,8 @@ def run_episode(
             include_front_camera_extrinsic=True,
             include_front_camera_intrinsic=True,
         )
-        verification_k = int(task_config["verification"]["k"])
-        verification_stride = int(task_config["verification"]["interval"])
+        verification_k = verification["k"]
+        verification_stride = verification["interval"]
         retained = verification_k * verification_stride + 1
         runtime = OraclePlusPlannerRuntime(
             env,
@@ -1631,7 +1767,7 @@ def run_episode(
                 task_config=task_config,
             )
 
-        repair_first_grasp = _grasp_repair(
+        repair_first_grasp = _grasp_request(
             client, first_inputs, args.vlm_point_coordinate_space, episode_deadline, record_first_attempt,
             run_dir=run_dir,
         )
@@ -1867,29 +2003,9 @@ def run_episode(
                 break
 
             call_dir = episode_dir / f"call_{decision_index}"
-            start_observation = _save_observation(
-                call_dir,
-                observation_id="subgoal_start_front",
-                pair=current_pair,
-                include_wrist=False,
+            start_observations, sliding_observations, current_observation = _save_followup_observations(
+                call_dir, verification, current_pair, recent_samples, final_pair, native_step,
             )
-            # A stride-aligned final step was already sampled. Replace it without
-            # evicting an earlier process frame from the bounded window.
-            if recent_samples and recent_samples[-1][0] == native_step:
-                recent_samples.pop()
-            recent_samples.append((native_step, final_pair))
-            window_steps, window_pairs = zip(*recent_samples, strict=True)
-            observation_window = _save_observation_window(
-                call_dir,
-                pairs=list(window_pairs),
-                prefix="recent",
-                include_wrist=include_wrist,
-                current_last=True,
-            )
-            sliding_observations = observation_window[:-1]
-            current_observation = observation_window[-1]
-            for observation, step_number in zip(sliding_observations, window_steps[:-1], strict=True):
-                observation["action_step"] = step_number
             current_image_shape = final_pair[0].shape[:2]
             if current_image_shape != VLM_GROUNDING_IMAGE_SHAPE:
                 raise RuntimeError(
@@ -1898,12 +2014,8 @@ def run_episode(
                 )
             policy_index = _active_keyframe_policy(memory)
             follow_inputs = memory.build_followup_inputs(
-                verification_parameters=followup_verification_parameters(
-                    task_config["verification"],
-                    start=start_observation,
-                    current=current_observation,
-                ),
-                subgoal_start_observations=[start_observation],
+                verification_parameters=verification,
+                subgoal_start_observations=start_observations,
                 recent_observations=sliding_observations,
                 current_observation=current_observation,
                 keyframe_policy_index=policy_index,
@@ -1918,8 +2030,12 @@ def run_episode(
                 resolver=memory.resolver,
             )
 
+            counts = _check_followup_images(images, follow_inputs, native_step)
+            record.setdefault("view_counts", []).append({
+                "call": decision_index, "action_steps": native_step, **counts,
+            })
             followup_paths = _observation_path_map(
-                [start_observation, *sliding_observations, current_observation]
+                [*start_observations, *sliding_observations, current_observation]
             )
 
             def commit_followup(output: dict[str, Any], _attempt: int) -> None:
@@ -1938,15 +2054,18 @@ def run_episode(
                         "failed with a recovery subgoal; verification "
                         "correction must not request another robot movement"
                     )
+                # Keep the separate request's coordinates out of planning logs and retries.
+                execution_output = dict(output) if separate_grasp else output
                 _validate_next_grounding(
                     memory,
                     contracts,
-                    output,
+                    execution_output,
                     current_image_shape,
                     args.vlm_point_coordinate_space,
-                    repair=repair_followup_grasp,
+                    repair=None if separate_grasp else grasp_request,
+                    separate_grasp=grasp_request if separate_grasp else None,
                 )
-                memory.commit_followup(output)
+                memory.commit_followup(execution_output)
 
             followup_call_frame = int(
                 getattr(runtime.env.unwrapped, "elapsed_steps", 0)
@@ -1961,9 +2080,17 @@ def run_episode(
                     attempt=attempt,
                 )
 
-            repair_followup_grasp = _grasp_repair(
+            def save_grounding_front() -> dict[str, Any]:
+                return _save_observation(
+                    call_dir / "grasp_grounding", observation_id="current_front",
+                    pair=final_pair, include_wrist=False,
+                )
+
+            separate_grasp = verification["separate_grasp_grounding"]
+            grasp_request = _grasp_request(
                 client, follow_inputs, args.vlm_point_coordinate_space, episode_deadline, record_followup_attempt,
                 run_dir=run_dir,
+                separate_front=save_grounding_front if separate_grasp else None,
             )
             output, raw, latency, request_latency = _infer_and_commit(
                 client=client,
@@ -1992,7 +2119,10 @@ def run_episode(
                     ),
                 )
             _write_information_source_artifacts(memory, source_dir)
-            resolution = _decision_summary(memory, output)
+            decision_output = output
+            if separate_grasp and (next_execution := memory.current_execution()) is not None:
+                decision_output = {**output, "grounding": next_execution["grounding"]}
+            resolution = _decision_summary(memory, decision_output)
             record["decisions"].append(
                 {
                     "call": decision_index,
@@ -2132,6 +2262,9 @@ def main() -> None:
         raise ValueError("vlm_port must be between 1 and 65535")
 
     run_dir = (args.save_dir / args.run_name).expanduser().resolve()
+    shared = args.shared_init_dir.expanduser().resolve() if args.shared_init_dir else None
+    if shared is not None and (shared == run_dir or run_dir in shared.parents):
+        raise ValueError("--shared-init-dir must be outside the run directory")
     if run_dir.exists() and args.overwrite:
         shutil.rmtree(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -2176,6 +2309,12 @@ def main() -> None:
         "f2g_checkpoint": f2g_health.get("checkpoint"),
     }
     run_config_path = run_dir / "run_config.json"
+    requested_config["camera_options"] = _camera_options(args)
+    requested_config["max_initial_observations"] = args.max_initial_observations
+    requested_config["planner_attempts"] = args.planner_attempts
+    if shared is not None:
+        requested_config["shared_init_dir"] = str(shared)
+        _record_shared_init(shared, args.run_name, requested_config)
     if run_config_path.exists() and not args.overwrite:
         existing_config = json.loads(run_config_path.read_text(encoding="utf-8"))
         config_was_migrated = False
@@ -2218,12 +2357,18 @@ def main() -> None:
                 completed.add(
                     (record["repeat_id"], record["task"], record["episode_id"])
                 )
-    for task in tasks:
-        requested = [
+    requested_by_task = {
+        task: [
             (repeat_id, task, episode_id)
             for repeat_id in range(1, args.num_repeats + 1)
             for episode_id in episode_ids
         ]
+        for task in tasks
+    }
+    remaining = sum(key not in completed for keys in requested_by_task.values() for key in keys)
+    timed_episodes = 0
+    episode_seconds = 0.0
+    for task, requested in requested_by_task.items():
         task_completed = sum(key in completed for key in requested)
         if task_completed == len(requested):
             continue
@@ -2234,22 +2379,24 @@ def main() -> None:
             file=STATUS_STREAM,
             dynamic_ncols=True,
             bar_format=(
-                "{desc}: {n_fmt}/{total_fmt} |{bar}| {percentage:3.0f}%"
+                "{desc}: {n_fmt}/{total_fmt} |{bar}| {percentage:3.0f}%{postfix}"
             ),
+            postfix=_eval_eta(remaining, timed_episodes, episode_seconds),
         )
         try:
-            path = run_dir / "task_configs" / f"{task}.json"
-            init_log_path = run_dir / "vlm_logs" / f"{task}_init_planning.json"
+            local_path = run_dir / "task_configs" / f"{task}.json"
+            path = shared / f"base_{task}.json" if shared else local_path
+            init_log_path = (shared or run_dir) / "vlm_logs" / f"{task}_init_planning.json"
             try:
                 task_config = None
-                if path.exists() and not args.overwrite:
+                if path.exists():
                     config = json.loads(path.read_text(encoding="utf-8"))
                     catalog = json.loads(ACTION_CATALOG_PATH.read_text(encoding="utf-8"))
                     try:
                         task_config = validate_task_config(config, catalog, task_name=task)
                     except (ValueError, TypeError) as error:
-                        if task_completed:
-                            raise ValueError(f"cached config is invalid; use a new RUN_NAME: {error}") from error
+                        if task_completed or shared:
+                            raise ValueError(f"cached config is invalid; use a fresh directory: {error}") from error
                         _status(f"[agentic] {task}: regenerating invalid cached config: {error}")
                     else:
                         _status(f"[agentic] {task}: reusing init planning configuration")
@@ -2266,7 +2413,16 @@ def main() -> None:
                         attempt_log_path=init_log_path,
                     )
                     _status(f"[agentic] {task}: init planning finished")
+                if shared:
+                    _pin_shared_plan(path, task)
+                    if local_path.exists() and json.loads(local_path.read_text(encoding="utf-8")) != task_config:
+                        raise ValueError("shared Init plan changed; use a fresh directory")
+                    _write_json(local_path, task_config)
+                verification = followup_verification_parameters(task_config["verification"], **_camera_options(args))
+                _write_json(run_dir / "verification" / f"{task}.json", verification)
             except (ValueError, TypeError) as error:
+                remaining -= len(requested) - task_completed
+                progress.set_postfix_str(_eval_eta(remaining, timed_episodes, episode_seconds), refresh=False)
                 init_failures[task] = {
                     "error": f"{type(error).__name__}: {error}",
                     "unrun_episodes": len(requested) - task_completed,
@@ -2279,12 +2435,14 @@ def main() -> None:
                 if key in completed:
                     continue
 
+                episode_start = time.monotonic()
                 record = run_episode(
                     task=task_name,
                     episode_id=episode_id,
                     repeat_id=repeat_id,
                     args=args,
                     task_config=task_config,
+                    verification=verification,
                     client=client,
                     run_dir=run_dir,
                 )
@@ -2307,6 +2465,10 @@ def main() -> None:
                     )
                 )
                 _write_jsonl(records_path, records)
+                episode_seconds += time.monotonic() - episode_start
+                timed_episodes += 1
+                remaining -= 1
+                progress.set_postfix_str(_eval_eta(remaining, timed_episodes, episode_seconds), refresh=False)
                 progress.update(1)
                 if record["status"] == "error":
                     error_text = " ".join(

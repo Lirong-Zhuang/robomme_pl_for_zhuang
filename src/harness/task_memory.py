@@ -69,27 +69,33 @@ _FOLLOWUP_STATUS_ALIASES = {
 def followup_verification_parameters(
     verification: Mapping[str, Any],
     *,
-    start: Mapping[str, Any],
-    current: Mapping[str, Any],
+    k_overall: int | None = None,
+    k_wrist: int | None = None,
+    init_overall: int = 1,
+    init_wrist: int = 0,
 ) -> dict[str, Any]:
-    """Describe the delivered cameras and window without changing the Init plan.
+    """Resolve follow-up camera limits without changing the model's Init plan.
 
-    Eval uses the same cameras at every window timepoint. A short action
-    changes the number of attachments, not the configured per-camera limit.
+    The default window uses the cameras and k selected in Init. The pre-action
+    baseline is independent of both First Planning and the sampled window.
     """
-    k = verification["k"]
-    views = [camera for camera in ("overall", "wrist") if camera in current]
+    if k_overall is None:
+        k_overall = verification["k"]
+    if k_wrist is None:
+        k_wrist = verification["k"] if "wrist" in verification.get("views", []) else 0
+    k = max(k_overall, k_wrist)
+    views = [name for name, limit in (("overall", k_overall), ("wrist", k_wrist)) if limit]
     return {
         "k": k,
         "k_includes_current": True,
         "views": views,
-        "separate_grasp_grounding": False,
+        "separate_grasp_grounding": k_overall == 0,
         "interval": verification["interval"],
         "interval_unit": verification["interval_unit"],
-        "k_overall": k if "overall" in views else 0,
-        "k_wrist": k if "wrist" in views else 0,
-        "init_overall": int("overall" in start),
-        "init_wrist": int("wrist" in start),
+        "k_overall": k_overall,
+        "k_wrist": k_wrist,
+        "init_overall": init_overall,
+        "init_wrist": init_wrist,
         "selection_reason": (
             "Fixed experiment. Per-camera k includes the current observation and up to k - 1 "
             "earlier process frames. A zero disables both for that camera. "

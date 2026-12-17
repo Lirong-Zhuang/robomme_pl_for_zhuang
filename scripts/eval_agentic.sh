@@ -20,23 +20,29 @@ cd "$REPO_ROOT"
 # Task goal + single keyframe: PickHighlight, ButtonUnmask,
 # Task goal + keyframes: ButtonUnmaskSwap,
 # Use ALL to run every RoboMME task, or provide a comma-separated subset.
-TASKS="${TASKS:-BinFill, PickXtimes, SwingXtimes}"
+TASKS="${TASKS:-BinFill, PickXtimes, SwingXtimes, PickHighlight, ButtonUnmask, ButtonUnmaskSwap}"
 
 # Exact comma-separated episode IDs override NUM_EPISODES. Leave empty to run
 # episode IDs 0..NUM_EPISODES-1.
-EPISODE_IDS=""
-NUM_EPISODES=50
+EPISODE_IDS="${EPISODE_IDS:-}"
+NUM_EPISODES="${NUM_EPISODES:-50}"
 
 # Repeat the same benchmark episode IDs with the same metadata seed/difficulty.
-NUM_REPEATS=1
+NUM_REPEATS="${NUM_REPEATS:-1}"
 
 MAX_STEPS=3000
 MAX_DECISIONS=50
 # Hard wall-clock limit for each episode, including planning, grounding,
 # execution, and verification correction calls.
 MAX_EPISODE_SECONDS=600
-HISTORY_SIZE=3
-HISTORY_STRIDE=16
+HISTORY_SIZE="${HISTORY_SIZE:-3}"
+HISTORY_STRIDE="${HISTORY_STRIDE:-16}"
+# Optional per-camera follow-up overrides. Empty means inherit Init's window.
+# Unlike HISTORY_SIZE, these two values are independent.
+K_OVERALL="${K_OVERALL:-}"
+K_WRIST="${K_WRIST:-}"
+INIT_OVERALL="${INIT_OVERALL:-}"
+INIT_WRIST="${INIT_WRIST:-}"
 MAX_INITIAL_OBSERVATIONS=16
 PLANNER_ATTEMPTS=3
 DEPTH_SCALE=0.001
@@ -46,13 +52,46 @@ DEPTH_SCALE=0.001
 # Change this value to 256, 512, 768, 1024, etc. before launching eval.
 GROUNDING_CAMERA_RESOLUTION="${GROUNDING_CAMERA_RESOLUTION:-768}"
 
-SAVE_DIR="runs/evaluation/agentic_v1"
+SAVE_DIR="${SAVE_DIR:-runs/evaluation/agentic_v1}"
 # Used exactly as written; no model-name suffix is added automatically.
-RUN_NAME="${RUN_NAME:-test_v1.25}"
+RUN_NAME="${RUN_NAME:-eval_agentic_v43}"
+RESULT_DIR="$SAVE_DIR/$RUN_NAME"
 # true deletes this run directory; false resumes non-error episode records and
 # reuses an already generated task config.
 OVERWRITE=false
 USE_TASK_CONFIG_EXAMPLES="${USE_TASK_CONFIG_EXAMPLES:-true}"
+
+# Optional camera overrides affect only the pre-action baseline and follow-up
+# window. Unset k values follow Init. First Planning always follows Init.
+eval_args=(
+    --tasks "$TASKS"
+    --episode-ids "$EPISODE_IDS"
+    --num-episodes "$NUM_EPISODES"
+    --num-repeats "$NUM_REPEATS"
+    --history-size "$HISTORY_SIZE"
+    --history-stride "$HISTORY_STRIDE"
+    --save-dir "$SAVE_DIR"
+    --run-name "$RUN_NAME"
+)
+for key in K_OVERALL K_WRIST INIT_OVERALL INIT_WRIST; do
+    value=${!key:-}
+    [[ -n $value ]] || continue
+    if [[ ! $value =~ ^[0-9]+$ || ( $key == INIT_* && ! $value =~ ^[01]$ ) ]]; then
+        echo "ERROR: invalid camera setting $key=$value" >&2
+        exit 2
+    fi
+    option=${key,,}
+    eval_args+=("--${option//_/-}" "$value")
+done
+if [[ -n ${SHARED_INIT_DIR:-} ]]; then
+    eval_args+=(--shared-init-dir "$SHARED_INIT_DIR")
+fi
+if [[ ${1:-} == --dry-run ]]; then
+    echo "Result directory: $RESULT_DIR"
+    printf '%q ' "${eval_args[@]}"
+    printf '\n'
+    exit 0
+fi
 
 # =============================================================================
 # Three-environment/model configuration
@@ -206,7 +245,7 @@ fi
 # /data path that pathlib uses for saved observation images.
 RUN_MEDIA_ROOT=$(python3 -c \
     'from pathlib import Path; import sys; print(Path(sys.argv[1]).expanduser().resolve())' \
-    "$SAVE_DIR/$RUN_NAME")
+    "$RESULT_DIR")
 mkdir -p "$RUN_MEDIA_ROOT"
 if ((NUM_EPISODES < 1 || NUM_REPEATS < 1 || MAX_STEPS < 1 || MAX_DECISIONS < 1 || MAX_EPISODE_SECONDS < 1 || HISTORY_SIZE < 1 || HISTORY_STRIDE < 1 || MAX_INITIAL_OBSERVATIONS < 1 || PLANNER_ATTEMPTS < 1 || GROUNDING_CAMERA_RESOLUTION < 1)); then
     echo "ERROR: all episode, step, history, attempt, and resolution values must be positive." >&2
@@ -288,19 +327,12 @@ args=(
     --pre-eval-gpu-snapshot "$GPU_BASELINE_FILE"
     --depth-scale "$DEPTH_SCALE"
     --grounding-camera-resolution "$GROUNDING_CAMERA_RESOLUTION"
-    --tasks "$TASKS"
-    --episode-ids "$EPISODE_IDS"
-    --num-episodes "$NUM_EPISODES"
-    --num-repeats "$NUM_REPEATS"
+    "${eval_args[@]}"
     --max-steps "$MAX_STEPS"
     --max-decisions "$MAX_DECISIONS"
     --max-episode-seconds "$MAX_EPISODE_SECONDS"
-    --history-size "$HISTORY_SIZE"
-    --history-stride "$HISTORY_STRIDE"
     --max-initial-observations "$MAX_INITIAL_OBSERVATIONS"
     --planner-attempts "$PLANNER_ATTEMPTS"
-    --save-dir "$SAVE_DIR"
-    --run-name "$RUN_NAME"
     "$overwrite_arg"
     "$examples_arg"
 )
@@ -347,7 +379,7 @@ echo "Agentic tasks: $TASKS"
 echo "Episodes: ${EPISODE_IDS:-0..$((NUM_EPISODES - 1))}"
 echo "Repeats: $NUM_REPEATS"
 echo "Per-episode wall-clock limit: ${MAX_EPISODE_SECONDS}s"
-echo "Result directory: $SAVE_DIR/$RUN_NAME"
+echo "Result directory: $RESULT_DIR"
 echo "vLLM local-media root: $RUN_MEDIA_ROOT"
 echo "Environments: VLM=$VLM_MAMBA_ENV, F2G=$F2G_MAMBA_ENV, eval=$EVAL_MAMBA_ENV"
 echo "Agentic VLM: $VLM_MODEL ($MODEL_PATH)"
