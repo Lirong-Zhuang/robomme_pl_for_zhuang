@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -76,6 +77,18 @@ def test_pickup_validates_required_target() -> None:
     action = build_action_registry()["solve_pickup"]
     with pytest.raises(ValueError, match="missing target role"):
         action.bind(ActionRequest("solve_pickup"))
+
+
+def test_swing_uses_benchmark_height_for_horizontal_motion() -> None:
+    action = build_action_registry()["solve_swingonto_whenhold"]
+    env, planner = Mock(), Mock()
+    env.unwrapped.agent.tcp.pose.q.tolist.return_value = [[1, 0, 0, 0]]
+    request = ActionRequest(action.name, targets={"target": _estimate()})
+
+    action(env, planner, request)
+
+    goal = planner.move_to_pose_with_screw.call_args.args[0]
+    assert goal.p == pytest.approx((0.1, 0.2, 0.10))
 
 
 def test_planning_only_arguments_are_not_forwarded_to_action() -> None:

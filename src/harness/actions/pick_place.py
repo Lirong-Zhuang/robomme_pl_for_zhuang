@@ -299,8 +299,8 @@ def solve_pickup_bin(env: Any, planner: Any, *, obj_pose: Pose3D, obj_size: Size
     return res
 
 
-def solve_swingonto_whenhold(env: Any, planner: Any, *, target_pose: Pose3D, height: float = 0.05) -> Any:
-    """Port Oracle ``solve_swingonto_whenhold``."""
+def solve_swingonto_whenhold(env: Any, planner: Any, *, target_pose: Pose3D, height: float = 0.10) -> Any:
+    """Match the 10 cm TCP height used for both targets by the SwingXtimes Oracle."""
 
     FINGER_LENGTH = 0.025
     env = env.unwrapped

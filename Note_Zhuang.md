@@ -30,6 +30,22 @@ Although it still shows an `NA / Insufficient Info` branch, the current
 `task_config.v1` contract uses only `completed`, `incomplete`, and `failed`;
 insufficient visual evidence is treated as `incomplete`.
 
+### Proposed sequence check for complete plans (2026-12-18)
+
+In `test_v1.28`, PickXtimes episodes 7 and 11 both had correct five-cycle
+initial plans. After the second placement, the follow-up planner selected the
+fifth pickup. TaskMemory appended the new step and both runs pressed the button
+after only three placements.
+
+For a complete plan, show the current step index, total steps, and expected
+successor on completion in the follow-up prompt. Before committing a
+`completed` transition, check the next key and arguments against that successor.
+Request a correction on mismatch. Allow changes through explicit replanning
+with a reason. Keep the same step on `incomplete`, allow retry or recovery
+on `failed`, and let partial plans expand as new evidence arrives. Test the
+two failing episodes alongside successful five-cycle runs and recovery cases.
+This proposal is pending implementation.
+
 ## Benchmark submodule synchronization
 
 `third_party/robomme_benchmark` is a Git submodule. The PL repository records
