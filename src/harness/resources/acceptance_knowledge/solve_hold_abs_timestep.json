@@ -1,0 +1,15 @@
+{
+  "action_name": "solve_hold_abs_timestep",
+  "success_conditions": [
+    "The robot maintains the requested pose during the observed interval."
+  ],
+  "failure_cases": [
+    {
+      "id": "unintended_motion",
+      "condition": "The robot visibly moves away from its hold pose."
+    }
+  ],
+  "visual_guidance": [
+    "Use supplied timing evidence only. A single still cannot prove elapsed time."
+  ]
+}

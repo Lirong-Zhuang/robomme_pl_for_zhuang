@@ -1,6 +1,6 @@
 # Task-config examples organized by information source
 
-The active `task_config.v1` examples are named by how evidence is acquired and
+The active `task_config.v2` examples are named by how evidence is acquired and
 retained, rather than by task name:
 
 - `task_goal_only.json`
@@ -27,6 +27,13 @@ argument, ordering rule, acceptance criterion, object role, note, keyframe event
 and runtime prompt must be generated anew from the current task inputs. Renaming an
 example's task or objects is not an acceptable generated config.
 
+Each subgoal adds only task-specific acceptance checks. Use success_conditions
+for individual necessary facts and failure_cases for objects with id and condition.
+Prefix task-specific failure IDs with `task_`. Both arrays may be
+empty. The harness supplies action checks, known failures and visual guidance.
+The follow-up returns failure_id from the current checks or other for a clear
+unlisted failure. Use JSON null for completed and in_progress.
+
 Every example uses the same two-prompt runtime interface:
 
 - `first_planning` is called once before any subgoal has executed. It performs no
@@ -37,10 +44,14 @@ Every example uses the same two-prompt runtime interface:
   list, its arguments include a `grasp_reference` with the target's coordinates
   and visible color in the execution-start overall image.
 - `followup_planning` is called after a subgoal execution attempt. In one response
-  it verifies the current subgoal as `completed`, `incomplete`, or `failed`, gives
+  it verifies the current subgoal as `completed`, `in_progress`, or `failed`, gives
   concise observable evidence, and selects the next key, text, arguments, and
-  current-image `grounding` object. An incomplete subgoal remains active; only a
-  completed subgoal advances.
+  current-image `grounding` object. The runtime appends shared verdict, recovery
+  and grounding instructions once. Keep task-specific evidence and sequencing
+  rules in the system prompt and labeled inputs in the user template. Only
+  `completed` counts toward the goal. On `in_progress`, preserve the current
+  key, text, arguments, identity and repetition while updating the live point.
+  A point supplied for a conflicting target is discarded before validation.
 
 Only the selected grasp requires VLM `grounding`. The harness renders its role,
 color policy, and coordinate convention from the action catalog and runner settings.
@@ -75,7 +86,7 @@ Runtime memory is split into two files inside each episode directory:
 - `task_state.json` is the complete, atomically replaced internal working state used
   for execution and recovery. It is not copied into a follow-up prompt. The runtime
   derives `{task_state}` as only an ordered JSON list of previously completed
-  subgoal text strings; current/incomplete/failed subgoals, coordinates, grounding,
+  subgoal text strings; current/in_progress/failed subgoals, coordinates, grounding,
   action details, paths, and event metadata are excluded.
 - `task_events.jsonl` is an append-only detailed event log read only for audit,
   recovery, or explicit history lookup.

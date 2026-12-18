@@ -14,37 +14,25 @@ ALLOWED_ACTIONS = {"solve_pickup", "solve_put_into_bin", "solve_button"}
 
 def _task_config() -> dict:
     return {
-        "schema_version": "task_config.v1",
+        "schema_version": "task_config.v2",
         "subgoals": [
             {
                 "subgoal_key": "pickup_cube",
                 "template": "pick up the {ordinal} {color} cube",
                 "action_name": "solve_pickup",
-                "acceptance": {
-                    "completed": "The intended {color} cube is held and lifted.",
-                    "incomplete": "The intended {color} cube is not yet lifted.",
-                    "failed": "A wrong cube is grasped.",
-                },
+                "acceptance": {"success_conditions": ["The held object is a {color} cube."], "failure_cases": []},
             },
             {
                 "subgoal_key": "put_into_bin",
                 "template": "put it into the bin",
                 "action_name": "solve_put_into_bin",
-                "acceptance": {
-                    "completed": "The cube is released into the bin.",
-                    "incomplete": "The cube remains held.",
-                    "failed": "The cube is released outside the bin.",
-                },
+                "acceptance": {"success_conditions": [], "failure_cases": []},
             },
             {
                 "subgoal_key": "press_button",
                 "template": "press the button",
                 "action_name": "solve_button",
-                "acceptance": {
-                    "completed": "The button completes a press cycle.",
-                    "incomplete": "The press is still ongoing.",
-                    "failed": "The press misses the button.",
-                },
+                "acceptance": {"success_conditions": [], "failure_cases": []},
             },
         ],
     }
@@ -145,8 +133,8 @@ def test_resolver_maps_key_to_action_and_instantiated_acceptance() -> None:
     resolved = resolver.resolve_planner_payload(_pickup_payload())
 
     assert resolved.action_name == "solve_pickup"
-    assert resolved.acceptance["completed"] == (
-        "The intended red cube is held and lifted."
+    assert resolved.acceptance["success_conditions"][-1] == (
+        "The held object is a red cube."
     )
     assert resolved.planner_payload() == _pickup_payload()
 
@@ -265,7 +253,7 @@ def test_first_output_canonicalization_projects_schema_and_trusts_sequence(
     assert output["arguments"] == {"ordinal": "first", "color": "red"}
 
 
-def test_incomplete_output_canonicalization_retains_current_subgoal(
+def test_in_progress_output_canonicalization_retains_current_subgoal(
     tmp_path: Path,
 ) -> None:
     memory = _memory(tmp_path)
@@ -277,6 +265,7 @@ def test_incomplete_output_canonicalization_retains_current_subgoal(
     output = memory.canonicalize_planner_output(
         {
             "status": "ambiguous",
+            "failure_id": None,
             "description": "The cube remains on the table.",
             "next_subgoal_key": "STOP",
             "next_subgoal": "STOP",
@@ -287,7 +276,7 @@ def test_incomplete_output_canonicalization_retains_current_subgoal(
         first_plan=False,
     )
 
-    assert output["status"] == "incomplete"
+    assert output["status"] == "in_progress"
     assert output["next_subgoal_key"] == "pickup_cube"
     assert output["next_subgoal"] == "pick up the first red cube"
     assert output["arguments"] == {"ordinal": "first", "color": "red"}
@@ -299,6 +288,7 @@ def test_followup_rejects_grounding_ok_as_verification_status(tmp_path: Path) ->
     memory.commit_first_plan(task_goal="Put one red cube into the bin.", planner_output=_first_plan_output())
     output = {
         "status": "ok",
+        "failure_id": None,
         "description": "The gripper visibly holds the red cube above the table.",
         "next_subgoal_key": "put_into_bin",
         "next_subgoal": "put it into the bin",
@@ -306,7 +296,7 @@ def test_followup_rejects_grounding_ok_as_verification_status(tmp_path: Path) ->
         "grounding": _no_grounding(),
     }
 
-    with pytest.raises(ValueError, match="top-level status must be completed, incomplete, or failed"):
+    with pytest.raises(ValueError, match="top-level status must be completed, in_progress, or failed"):
         memory.canonicalize_planner_output(output, first_plan=False)
     assert memory.current_execution()["subgoal_key"] == "pickup_cube"
 
@@ -327,6 +317,7 @@ def test_stop_output_canonicalization_fixes_text_arguments_and_grounding_key(
     output = memory.canonicalize_planner_output(
         {
             "status": "done",
+            "failure_id": None,
             "description": "The task is visibly complete.",
             "next_subgoal_key": "stop",
             "next_subgoal": "finished",
@@ -361,8 +352,8 @@ def test_first_plan_creates_state_and_append_only_event(tmp_path: Path) -> None:
     assert execution["grounding"] == _point_grounding(
         "object", color_hint="red"
     )
-    assert execution["acceptance"]["completed"] == (
-        "The intended red cube is held and lifted."
+    assert execution["acceptance"]["success_conditions"][-1] == (
+        "The held object is a red cube."
     )
 
     events = memory.query_events()
@@ -434,8 +425,8 @@ def test_followup_inputs_include_only_completed_subgoal_history_and_acceptance(
     )
 
     assert inputs["current_subgoal_key"] == "pickup_cube"
-    assert inputs["acceptance_criteria"]["completed"] == (
-        "The intended red cube is held and lifted."
+    assert inputs["acceptance_criteria"]["success_conditions"][-1] == (
+        "The held object is a red cube."
     )
     assert inputs["task_state"] == []
     assert "robot_state" not in inputs
@@ -489,6 +480,7 @@ def test_keyframe_task_selects_trusted_observation_id_and_saves_path(
     memory.commit_followup(
         {
             "status": "completed",
+            "failure_id": None,
             "description": "The highlight is visible on the red cube at left.",
             "next_subgoal_key": "put_into_bin",
             "next_subgoal": "put it into the bin",
@@ -789,7 +781,7 @@ def test_sequence_keyframe_allows_reused_window_id_at_a_new_path(
     ]
 
 
-def test_incomplete_retains_current_subgoal_and_increments_attempt(
+def test_in_progress_retains_current_subgoal_and_increments_attempt(
     tmp_path: Path,
 ) -> None:
     memory = _memory(tmp_path)
@@ -800,7 +792,8 @@ def test_incomplete_retains_current_subgoal_and_increments_attempt(
 
     state = memory.commit_followup(
         {
-            "status": "incomplete",
+            "status": "in_progress",
+            "failure_id": None,
             "description": "The cube remains on the table.",
             "next_subgoal_key": "pickup_cube",
             "next_subgoal": "pick up the first red cube",
@@ -830,6 +823,7 @@ def test_completed_advances_and_resolves_next_action(tmp_path: Path) -> None:
     state = memory.commit_followup(
         {
             "status": "completed",
+            "failure_id": None,
             "description": "The red cube is visibly held above the table.",
             "next_subgoal_key": "put_into_bin",
             "next_subgoal": "put it into the bin",
@@ -862,6 +856,7 @@ def test_followup_history_collects_multiple_completed_subgoals_in_order(
     memory.commit_followup(
         {
             "status": "completed",
+            "failure_id": None,
             "description": "The red cube is visibly held above the table.",
             "next_subgoal_key": "put_into_bin",
             "next_subgoal": "put it into the bin",
@@ -872,6 +867,7 @@ def test_followup_history_collects_multiple_completed_subgoals_in_order(
     memory.commit_followup(
         {
             "status": "completed",
+            "failure_id": None,
             "description": "The cube is released into the bin.",
             "next_subgoal_key": "press_button",
             "next_subgoal": "press the button",
@@ -901,6 +897,7 @@ def test_completed_stop_has_no_current_action(tmp_path: Path) -> None:
     memory.commit_followup(
         {
             "status": "completed",
+            "failure_id": None,
             "description": "The red cube is held.",
             "next_subgoal_key": "put_into_bin",
             "next_subgoal": "put it into the bin",
@@ -912,6 +909,7 @@ def test_completed_stop_has_no_current_action(tmp_path: Path) -> None:
     state = memory.commit_followup(
         {
             "status": "completed",
+            "failure_id": None,
             "description": "The cube is released into the bin.",
             "next_subgoal_key": "STOP",
             "next_subgoal": "STOP",
@@ -935,6 +933,7 @@ def test_failed_retry_does_not_mark_completion(tmp_path: Path) -> None:
     state = memory.commit_followup(
         {
             "status": "failed",
+            "failure_id": "slip",
             "description": "The cube was dropped but remains reachable.",
             "next_subgoal_key": "pickup_cube",
             "next_subgoal": "pick up the first red cube",
@@ -974,6 +973,7 @@ def test_dynamic_followup_subgoal_is_appended_to_prefix_plan(tmp_path: Path) -> 
     state = memory.commit_followup(
         {
             "status": "completed",
+            "failure_id": None,
             "description": "The button completed a press cycle.",
             "next_subgoal_key": "pickup_cube",
             "next_subgoal": "pick up the first red cube",
@@ -1038,7 +1038,7 @@ def test_task_state_is_rejected_with_different_config(tmp_path: Path) -> None:
     )
 
     changed = _task_config()
-    changed["subgoals"][0]["acceptance"]["completed"] = "Different criterion."
+    changed["subgoals"][0]["acceptance"]["success_conditions"] = ["Different criterion."]
     reopened = TaskMemory(episode_dir, changed, ALLOWED_ACTIONS)
 
     with pytest.raises(RuntimeError, match="different task config"):

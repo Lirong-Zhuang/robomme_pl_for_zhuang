@@ -36,6 +36,7 @@ from harness.init_planning import keyframe_evidence_constraint  # noqa: E402
 from harness.init_planning import prepare_generated_task_config  # noqa: E402
 from harness.init_planning import task_config_example_paths  # noqa: E402
 from harness.prompts import build_task_init_messages  # noqa: E402
+from harness.task_memory import SubgoalResolver  # noqa: E402
 from harness.vlm_client import AgenticVLMClient  # noqa: E402
 
 
@@ -240,8 +241,8 @@ def _validate_task_config(
             "Unexpected top-level fields: "
             f"expected {sorted(_REQUIRED_TOP_LEVEL_FIELDS)}, got {sorted(config)}"
         )
-    if config["schema_version"] != "task_config.v1":
-        raise ValueError("schema_version must be 'task_config.v1'")
+    if config["schema_version"] != "task_config.v2":
+        raise ValueError("schema_version must be 'task_config.v2'")
 
     action_names = {
         action["name"]
@@ -264,15 +265,7 @@ def _validate_task_config(
         subgoal_keys.add(subgoal_key)
         if subgoal.get("action_name") not in action_names:
             raise ValueError(f"subgoals[{index}] uses an unknown action")
-        acceptance = subgoal.get("acceptance")
-        if not isinstance(acceptance, dict) or set(acceptance) != {
-            "completed",
-            "incomplete",
-            "failed",
-        }:
-            raise ValueError(
-                f"subgoals[{index}].acceptance must define exactly three states"
-            )
+    SubgoalResolver(config, action_names)
 
     planning = config["planning"]
     sources = planning.get("information_sources")

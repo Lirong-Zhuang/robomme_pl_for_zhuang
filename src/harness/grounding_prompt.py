@@ -7,6 +7,7 @@ import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from .acceptance import acceptance_templates
 from .grounding.color_hints import RGB_PROTOTYPES
 from .task_memory import SubgoalResolver
 
@@ -115,20 +116,36 @@ def render_followup_output(
     uses_keyframes: bool,
 ) -> str:
     lines = [
-        "Follow-up response",
-        'Set top-level status to "completed", "incomplete", or "failed" for the executed action.',
+        "Verify the current subgoal, choose the next action, then ground it.",
+        "Compare baseline, process and final views in order. Check each success condition and "
+        "failure case independently. Use visual_guidance only as hints. Later occlusion preserves "
+        "a proven event, but a required final state must still hold. Missing evidence alone proves "
+        "neither success nor failure. In description, give the visible outcome and decisive process evidence.",
+        'Set top-level status to "completed", "in_progress", or "failed" for the executed action.',
+        "completed: all success conditions supported and no unresolved failure. Only then count "
+        "the step and advance per task policy.",
+        "failed: clear unresolved failure or violated necessary condition. Retry or restore missing "
+        "preconditions with a listed action. If empty-handed, recover the grasp before placing.",
+        "in_progress: neither verdict is supported, including unresolved conflicting views. "
+        "Keep the same key, text, arguments, target identity and repetition. Never repeat an uncertain release.",
+        'For failed, set failure_id to the matching current failure_cases id or "other" if unlisted. '
+        "Otherwise use JSON null.",
+        "Only when finished or unrecoverable, set next_subgoal_key and next_subgoal to STOP with arguments={}.",
+        "If a point is required, locate only the selected target at its current position.",
         'Use "ok", "ambiguous", and "not_required" only in grounding.status for the next action.',
-        "Use process and final frames. A visible release over the destination counts despite later occlusion.",
-        "Use incomplete only when repeating is physically meaningful.",
     ]
+    if uses_keyframes:
+        lines.append("Evaluate keyframe saving independently of status.")
     for subgoal in subgoals:
         if contract_for(subgoal["action_name"])["mode"] == "vlm_points":
             continue
         template = subgoal["template"]
-        if any("{" in text for text in (template, *subgoal.get("acceptance", {}).values())):
+        checks = subgoal.get("acceptance")
+        if "{" in template or (checks and any("{" in text for text in acceptance_templates(checks))):
             continue
         example = {
             "status": "completed",
+            "failure_id": None,
             "description": "<visible evidence for the executed action>",
             "next_subgoal_key": subgoal["subgoal_key"],
             "next_subgoal": template,

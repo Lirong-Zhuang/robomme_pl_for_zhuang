@@ -10,7 +10,11 @@ import imageio.v3 as iio
 import numpy as np
 import pytest
 
+from harness.init_planning import ACTION_CATALOG_PATH
 from harness.vlm_client import AgenticVLMClient
+
+
+EXAMPLES = ACTION_CATALOG_PATH.parents[1] / "task_config_examples"
 
 
 @pytest.fixture(scope="module")
@@ -51,6 +55,8 @@ def mock_run(evaluator, tmp_path, monkeypatch):
     client.init_retry_max_tokens = client.model_context_limit = 8192
     client.metrics.return_value = {}
     monkeypatch.setattr(ev, "AgenticVLMClient", mock.Mock(return_value=client))
+    # Other test modules may already have imported the real lazy F2G client.
+    monkeypatch.setattr(ev, "F2GClient", mock.Mock())
     ev.F2GClient.return_value.health.return_value = {}
     episode = mock.Mock(return_value={"task": "BinFill", "status": "success", "repeat_id": 1, "episode_id": 0})
     monkeypatch.setattr(ev, "run_episode", episode)
@@ -244,6 +250,10 @@ def test_camera_pixels_in_http_request(evaluator, tmp_path, monkeypatch, counts,
     assert [r["action_step"] for r in recent] == [int(pair[0][0, 0, 0]) for _, pair in list(samples)[:-1]]
     assert "action_step" not in final
     assert "Observation availability overrides generic camera requirements" in messages[0]["content"]
+    assert "failure_id" in messages[0]["content"]
+    assert "missed_button" in messages[1]["content"]
+    assert "task_early_stop" in messages[1]["content"]
+    assert "empty_grasp" not in messages[1]["content"]
     assert sum(actual[f"{kind}_{view}"] for view in ("overall", "wrist") for kind in ("init", "k")) == len(expected)
     for view, k in zip(("overall", "wrist"), counts[:2]):
         assert actual[f"k_{view}"] == min(k, (steps - 1) // 16 + 1)
@@ -271,10 +281,115 @@ def test_camera_pixels_in_http_request(evaluator, tmp_path, monkeypatch, counts,
     assert [int(iio.imread(path)[0, 0, 0]) for path in images] == expected
 
 
-def test_separate_grounding_only_for_grasps(evaluator, tmp_path):
+@pytest.mark.parametrize("path", sorted(EXAMPLES.glob("*.json")), ids=lambda path: path.stem)
+def test_followup_renders_each_source_once(evaluator, tmp_path, path):
+    ev = evaluator
+    config = json.loads(path.read_text())
+    memory = ev.TaskMemory(tmp_path, config, {s["action_name"] for s in config["subgoals"]})
+
+    def frame(name):
+        return {"image": "<image>", "image_path": name + ".png"}
+
+    inputs = {
+        "task_goal": "sample goal", "task_state": ["completed step"],
+        "current_subgoal_key": "sample_key", "current_subgoal": "current step",
+        "acceptance_criteria": {"success_conditions": ["sample condition"], "failure_cases": []},
+        "verification_parameters": config["verification"], "current_subgoal_sequence": ["sequence entry"],
+        "subgoal_start_observations": [frame("start")], "recent_observations": [frame("recent")],
+        "current_observation": frame("final"),
+    }
+    expected = ["start", "recent", "final"]
+    if memory.uses_video_subgoal_list:
+        inputs["video_subgoal_list"] = [{"arguments": {"identity": "locked identity"}}]
+    if memory.uses_keyframes:
+        inputs["keyframe_policy"] = {"save_when": "sample cue"}
+        inputs["saved_keyframe"] = frame("saved")
+        expected.insert(0, "saved")
+    messages, paths = ev._build_planner_messages(
+        config, run_dir=tmp_path, prompt_name="followup_planning", inputs=inputs,
+        point_coordinate_space="pixel", contracts=ev.GroundingContractRegistry.from_catalog(ev.ACTION_CATALOG_PATH),
+        resolver=memory.resolver,
+    )
+    system, user = (message["content"] for message in messages)
+    assert system.count("Verify the current subgoal, choose the next action, then ground it.") == 1
+    assert system.count("Keep the same key, text, arguments, target identity and repetition.") == 1
+    assert "failure_id" in system and ("keyframe_save" in system) == memory.uses_keyframes
+    assert user.count("sample condition") == 1
+    assert user.count("locked identity") == int(memory.uses_video_subgoal_list)
+    assert user.count("sample cue") == int(memory.uses_keyframes)
+    assert [Path(p).stem for p in paths] == expected
+
+
+@pytest.mark.parametrize("changed", ["none", "key", "arguments", "text", "both"])
+def test_in_progress_grounding_stays_with_its_target(evaluator, tmp_path, changed):
+    ev = evaluator
+    config = _base_config(ev)
+    memory = ev.TaskMemory(tmp_path / "memory", config, {s["action_name"] for s in config["subgoals"]})
+    contracts = ev.GroundingContractRegistry.from_catalog(ev.ACTION_CATALOG_PATH)
+
+    def pickup(ordinal):
+        return {"subgoal_key": "pickup_cube", "subgoal": f"pick up the {ordinal} blue cube",
+                "arguments": {"ordinal": ordinal, "color": "blue"}}
+
+    def point(x):
+        return {"status": "ok", "image_ref": "current_front",
+                "targets": {"object": {"point_xy": [x, 63], "color_hint": "blue"}}}
+
+    first, second = pickup("first"), pickup("second")
+    put = {"subgoal_key": "put_into_bin", "subgoal": "put it into the bin", "arguments": {}}
+    goal = "Put two blue cubes into the bin."
+    memory.commit_first_plan(task_goal=goal, planner_output={
+        "subgoal_sequence": [first, put, second, put], "next_subgoal_key": first["subgoal_key"],
+        "next_subgoal": first["subgoal"], "arguments": first["arguments"], "grounding": point(40),
+    })
+    output = {
+        "status": "in_progress", "failure_id": None, "description": "Grasp is occluded.",
+        "next_subgoal_key": "STOP" if changed == "key" else first["subgoal_key"],
+        "next_subgoal": second["subgoal"] if changed in ("text", "both") else first["subgoal"],
+        "arguments": second["arguments"] if changed in ("arguments", "both") else first["arguments"],
+        "grounding": point(195),
+    }
+    frame = np.zeros((256, 256, 3), np.uint8)
+    current = ev._save_observation(tmp_path, observation_id="current_front", pair=(frame, frame), include_wrist=False)
+    client = mock.Mock()
+    client.infer_json.return_value = ({"point_xy": [75, 63], "color_hint": "blue"}, "", 1, 1)
+    repair = ev._grasp_request(client, {"task_goal": goal, "current_observation": current},
+                               "pixel", time.monotonic() + 30, mock.Mock(), run_dir=tmp_path)
+    ev._canonicalize_planner_subgoals(memory, output, first_plan=False)
+    ev._validate_next_grounding(memory, contracts, output, (256, 256), "pixel", repair=repair)
+    state = memory.commit_followup(output)
+    active = memory.current_execution()
+    assert state["plan"]["current_index"] == 0 and not state["progress"]["completed_subgoal_ids"]
+    assert active["arguments"] == first["arguments"] and active["attempt"] == 2
+    assert active["grounding"] == point(195 if changed == "none" else 75)
+    if changed == "none":
+        client.infer_json.assert_not_called()
+    else:
+        client.infer_json.assert_called_once()
+        request = client.infer_json.call_args.kwargs
+        assert first["subgoal"] in request["messages"][1]["content"]
+        assert '"ordinal": "first"' in request["messages"][1]["content"]
+        assert "second" not in request["messages"][1]["content"]
+        assert [Path(path) for path in request["images"]] == [tmp_path / "current_front_overall.png"]
+
+
+@pytest.mark.parametrize("with_reference", [False, True])
+def test_separate_grounding_only_for_grasps(evaluator, tmp_path, with_reference):
     ev = evaluator
     contracts = ev.GroundingContractRegistry.from_catalog(ev.ACTION_CATALOG_PATH)
-    config = _base_config(ev)
+    if with_reference:
+        config = json.loads((EXAMPLES / "task_goal_plus_video_subgoal_list.json").read_text())
+        goal = "Move the cube as demonstrated."
+        arguments = {"grasp_reference": {
+            "image_ref": "execution_start_overall", "coordinate_space": "normalized_1000",
+            "targets": {"object": {"point_xy": [430, 610], "color_hint": "red"}},
+        }}
+        other = ("push_cube_to_target", "close the gripper and push the cube to the target")
+    else:
+        config = _base_config(ev)
+        goal = "Fill the bin"
+        arguments = {"ordinal": "first", "color": "red"}
+        other = ("press_button", "press the button")
     memory = ev.TaskMemory(tmp_path / "memory", config, {s["action_name"] for s in config["subgoals"]})
     final = (np.full((256, 256, 3), 40, np.uint8), np.full((256, 256, 3), 140, np.uint8))
     calls = []
@@ -292,26 +407,51 @@ def test_separate_grounding_only_for_grasps(evaluator, tmp_path):
             "choices": [{"message": {"content": json.dumps({"point_xy": [72, 83], "color_hint": "red"})}}],
         }).encode()
         request = ev._grasp_request(
-            client, {"task_goal": "Fill the bin"}, "pixel", time.monotonic() + 30, calls.append,
+            client, {"task_goal": goal}, "pixel", time.monotonic() + 30, calls.append,
             run_dir=tmp_path, separate_front=front,
         )
-        for key, text in [("press_button", "press the button"), ("STOP", "STOP")]:
+        for key, text in [other, ("STOP", "STOP")]:
             output = {"next_subgoal_key": key, "next_subgoal": text, "arguments": {}}
             ev._validate_next_grounding(memory, contracts, output, (256, 256), "pixel", separate_grasp=request)
             assert output["grounding"]["status"] == "not_required"
         assert not calls and not (tmp_path / "grasp_grounding").exists()
         pickup = {
-            "next_subgoal_key": "pickup_cube", "next_subgoal": "pick up the first red cube",
-            "arguments": {"ordinal": "first", "color": "red"},
+            "next_subgoal_key": "pickup_cube",
+            "next_subgoal": "pick up the cube" if with_reference else "pick up the first red cube",
+            "arguments": arguments,
             "grounding": {"status": "ok", "image_ref": "current_front",
                           "targets": {"object": {"point_xy": [1, 2], "color_hint": "red"}}},
         }
         ev._validate_next_grounding(memory, contracts, pickup, (256, 256), "pixel", separate_grasp=request)
         assert pickup["grounding"]["targets"]["object"]["point_xy"] == [72, 83]
         assert len(calls) == 1 and calls[0]["phase"] == "grasp_grounding"
+        assert calls[0]["image_inputs"]["selected_arguments"] == arguments
         assert send.call_count == 2  # model discovery and one grounding request
         payload = json.loads(send.call_args.args[0].data)
+        assert ("execution_start_overall" in json.dumps(payload["messages"][-1])) == with_reference
         urls = [p["image_url"]["url"] for p in payload["messages"][-1]["content"] if p["type"] == "image_url"]
         path = tmp_path / "grasp_grounding/current_front_overall.png"
         assert urls == [path.as_uri()]
         np.testing.assert_array_equal(iio.imread(path), final[0])
+
+
+def test_resume_requires_same_acceptance_library(evaluator, tmp_path, monkeypatch, mock_run):
+    monkeypatch.setattr(sys, "argv", _args(tmp_path, "same", shared=False))
+    evaluator.main()
+    path = tmp_path / "test" / "same"
+    for filename in ("run_config.json", "summary.json"):
+        record = json.loads((path / filename).read_text())
+        assert record["agentic_version"] == "v1.1"
+        assert record["acceptance_knowledge_sha256"] == evaluator.knowledge_sha256()
+    monkeypatch.setattr(evaluator, "knowledge_sha256", lambda: "changed")
+    with pytest.raises(RuntimeError, match="resume configuration differs"):
+        evaluator.main()
+
+
+def test_developer_log_records_executed_failure_and_next_selection(evaluator):
+    prediction = evaluator._prediction_log({
+        "status": "failed", "failure_id": "empty_grasp", "next_subgoal": "pick up the blue cube"
+    })
+    assert prediction == {
+        "status": "failed", "failure_id": "empty_grasp", "next_subgoal": "pick up the blue cube"
+    }

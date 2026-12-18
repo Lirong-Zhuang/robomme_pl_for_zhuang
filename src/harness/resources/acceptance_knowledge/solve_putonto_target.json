@@ -1,0 +1,25 @@
+{
+  "action_name": "solve_putonto_target",
+  "success_conditions": [
+    "The placed object rests on the designated target.",
+    "The gripper releases the carried object and no longer holds it."
+  ],
+  "failure_cases": [
+    {
+      "id": "empty_transfer",
+      "condition": "The gripper is visibly empty throughout the approach and release."
+    },
+    {
+      "id": "missed_destination",
+      "condition": "The object drops or lands outside the target."
+    },
+    {
+      "id": "still_held",
+      "condition": "The object clearly remains in the gripper after the release attempt."
+    }
+  ],
+  "visual_guidance": [
+    "Look for the carried object moving into the destination before separation. An empty gripper at the end alone cannot prove placement.",
+    "Check final support after separation."
+  ]
+}

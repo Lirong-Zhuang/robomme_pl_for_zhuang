@@ -15,7 +15,7 @@ The current workflow has three stages:
 
 1. **Init Planning** starts with the task category, task description, trusted
    action candidates, learned operational notes, and a Task Config package. It
-   generates a category-level `Task_config_v1` and initializes `Task_log`; it
+   generates a category-level `task_config.v2` and initializes `Task_log`; it
    does not assume an episode-specific task goal.
 2. **In-Task Verification** reads the active Task Config and Task Log, evaluates
    the current subgoal from the configured observation window, and records the
@@ -25,10 +25,28 @@ The current workflow has three stages:
    calls select or regenerate the next subgoal and bind it to a trusted action
    before grounding and execution.
 
-The figure is the current framework sketch and may evolve with the harness.
-Although it still shows an `NA / Insufficient Info` branch, the current
-`task_config.v1` contract uses only `completed`, `incomplete`, and `failed`;
-insufficient visual evidence is treated as `incomplete`.
+### Agentic v1.1 acceptance
+
+The default evaluation is `runs/evaluation/agentic_v1.1/test_v1.1.0`. Generate
+fresh `task_config.v2` files for this version. Old v1 runs remain separate.
+The figure above predates the three-state verification rules.
+
+- Init supplies only task-specific `success_conditions` and `failure_cases`.
+  Each case contains an `id` and an observable `condition`. Both arrays may
+  be empty when the action already specifies everything needed.
+- The harness adds the executed action's checks and visual guidance from
+  [acceptance_knowledge](src/harness/resources/acceptance_knowledge/).
+  Only the resulting current criteria are sent to follow-up planning.
+- The VLM reports `completed` when all necessary conditions hold, `failed`
+  for a demonstrated unresolved failure and `in_progress` otherwise.
+  The latter retains the current step for another attempt. For a release, the
+  evaluator requests correction on the same evidence without re-execution.
+  Exhausting the correction budget ends the episode with an error.
+- Follow-up JSON includes `failure_id`. A failed attempt uses a current case
+  ID or `other` for an unlisted failure. Other statuses use JSON null.
+  Check `episodes.jsonl`, `task_events.jsonl` and `last_verification`
+  for the verdict and evidence. The run configuration pins the knowledge
+  library digest so a changed library requires a new run.
 
 ### Proposed sequence check for complete plans (2026-12-18)
 
@@ -270,7 +288,7 @@ The bar reports only the task name, completed/total episodes, and percentage;
 separate status lines report init planning, in-task planning, execution, and
 verification transitions.
 Detailed evaluator output is redirected to
-`runs/evaluation/agentic_v1/server_logs/<run-name>_eval.log`. Each task/repeat
+`runs/evaluation/agentic_v1.1/server_logs/<run-name>_eval.log`. Each task/repeat
 stores the exact overall/wrist request images under `images/ep_<id>/`, annotated
 rollout videos under `videos/`, and one complete raw/parsed VLM trace per episode
 under `vlm_logs/`. Tasks that receive a pre-recorded demonstration additionally

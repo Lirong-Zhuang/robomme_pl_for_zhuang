@@ -34,6 +34,7 @@ for root in (REPO_ROOT / "src", THIRD_PARTY_ROOT, ROBOMME_EXAMPLES_ROOT):
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
 
+from harness.acceptance import knowledge_sha256
 from harness.actions import ActionExecutor
 from harness.actions import build_action_registry
 from harness.actions import resolve_action_arguments
@@ -74,9 +75,6 @@ from utils import TASK_NAME_LIST
 GROUNDING_CAMERA_NAME = "grounding_camera"
 VLM_GROUNDING_IMAGE_SHAPE = (256, 256)
 ROBOMME_EPISODE_STATUSES = frozenset({"success", "fail", "timeout", "error"})
-NON_REPEATABLE_RELEASE_ACTIONS = frozenset(
-    {"solve_put_into_bin", "solve_putonto_target", "solve_putdown"}
-)
 
 
 class EpisodeTimeLimitReached(TimeoutError):
@@ -412,11 +410,13 @@ def _observation_ids(value: Any) -> list[str]:
 
 
 def _prediction_log(output: Mapping[str, Any]) -> dict[str, Any]:
-    """Retain only the predicted next subgoal and necessary image points."""
+    """Retain the verdict, predicted next subgoal and necessary image points."""
 
     prediction: dict[str, Any] = {
         "next_subgoal": output.get("next_subgoal"),
     }
+    if "status" in output:
+        prediction.update(status=output["status"], failure_id=output.get("failure_id"))
     grounding = output.get("grounding")
     targets = grounding.get("targets") if isinstance(grounding, Mapping) else None
     if isinstance(targets, Mapping):
@@ -837,6 +837,10 @@ def _build_planner_messages(
             continue
         if field_name not in inputs:
             raise ValueError(f"planner input is missing {field_name!r}")
+        if field_name == "acceptance_criteria":
+            # Text-only criteria are repeated each turn. Avoid indented JSON overhead.
+            rendered[field_name] = json.dumps(inputs[field_name], ensure_ascii=False, separators=(",", ":"))
+            continue
         rendered[field_name], paths = _render_image_input(inputs[field_name], run_dir=run_dir)
         image_paths.extend(paths)
         if field_name == "saved_keyframe" and retained_keyframes:
@@ -1039,10 +1043,15 @@ def _grasp_request(
                 )
                 if key in inputs
             }
+        # A grasp reference can live only in the arguments, outside the display
+        # text. Bind it to this selection even when the request uses one view.
+        if output.get("arguments"):
+            context["selected_arguments"] = output["arguments"]
         rendered_context, images = _render_image_input(context, run_dir=run_dir)
         messages = [
             {"role": "system", "content": (
-                "Locate the specified grasp. Return flat JSON with exactly point_xy and color_hint. "
+                "Locate the selected target on current_front. Use historical points only for identity. "
+                "Return flat JSON with exactly point_xy and color_hint. "
                 f"{coordinate_instruction(coordinate_space)} "
                 'If unclear, return {"point_xy":null,"color_hint":null}.'
             )},
@@ -1119,7 +1128,7 @@ def _infer_and_commit(
                 "Keep each system_prompt short: list the configured subgoal keys and exact actions, "
                 "then state only the current task's sequence, identity, memory, and recovery rules. "
                 "Omit per-subgoal JSON examples and boilerplate grounding rules in these prompts; "
-                "the harness supplies the runtime format. Keep the remaining task_config.v1 fields."
+                "the harness supplies the runtime format. Keep the remaining task_config.v2 fields."
             )
         if isinstance(last_error, VLMJSONResponseError):
             reason = (
@@ -2043,17 +2052,6 @@ def run_episode(
                 _validate_keyframe_candidate(
                     output, follow_inputs.get("keyframe_policy", {}), followup_paths,
                 )
-                if (
-                    execution["action_name"] in NON_REPEATABLE_RELEASE_ACTIONS
-                    and output.get("status") == "incomplete"
-                ):
-                    raise ValueError(
-                        f"{execution['action_name']} is a non-repeatable "
-                        "release action: return completed and plan the next "
-                        "subgoal when the object was released, or return "
-                        "failed with a recovery subgoal; verification "
-                        "correction must not request another robot movement"
-                    )
                 # Keep the separate request's coordinates out of planning logs and retries.
                 execution_output = dict(output) if separate_grasp else output
                 _validate_next_grounding(
@@ -2287,6 +2285,8 @@ def main() -> None:
     f2g_health = F2GClient(base_url=args.f2g_url).health()
     example_mode = args.task_config_example_mode if args.use_task_config_examples else "disabled"
     requested_config = {
+        "agentic_version": "v1.1",
+        "acceptance_knowledge_sha256": knowledge_sha256(),
         "tasks": tasks,
         "episode_ids": episode_ids,
         "num_repeats": args.num_repeats,
@@ -2486,6 +2486,8 @@ def main() -> None:
     summary = {
         "created_at": datetime.now(timezone.utc).isoformat(),
         "framework": "agentic_opencv_f2g_oracle_actions",
+        "agentic_version": requested_config["agentic_version"],
+        "acceptance_knowledge_sha256": requested_config["acceptance_knowledge_sha256"],
         "tasks": tasks,
         "episode_ids": episode_ids,
         "num_repeats": args.num_repeats,

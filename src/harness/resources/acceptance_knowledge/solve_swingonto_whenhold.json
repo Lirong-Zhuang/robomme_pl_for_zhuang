@@ -1,0 +1,24 @@
+{
+  "action_name": "solve_swingonto_whenhold",
+  "success_conditions": [
+    "The held object reaches the requested target side above its disk.",
+    "The gripper retains the object through the move."
+  ],
+  "failure_cases": [
+    {
+      "id": "slip",
+      "condition": "The object falls from the gripper."
+    },
+    {
+      "id": "wrong_target",
+      "condition": "The move ends over the opposite disk."
+    },
+    {
+      "id": "missed_target",
+      "condition": "The object visibly stops short of the disk."
+    }
+  ],
+  "visual_guidance": [
+    "Check the object relative to the disk. A transient activation supports arrival. Settling or release belongs to a later action."
+  ]
+}

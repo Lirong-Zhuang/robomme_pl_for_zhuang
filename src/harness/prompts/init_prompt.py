@@ -20,8 +20,8 @@ from .general_notes import DEFAULT_GENERAL_NOTES
 from .task_description import get_task_description
 
 
-TASK_CONFIG_SCHEMA_VERSION = "task_config.v1"
-INIT_PROMPT_VERSION = "minimal_task_config_v43_current_in_window"
+TASK_CONFIG_SCHEMA_VERSION = "task_config.v2"
+INIT_PROMPT_VERSION = "minimal_task_config_v45_compact_followup"
 DIRECT_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_direct_json_v1"
 ON_DEMAND_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_on_demand_examples_v3"
 
@@ -59,7 +59,7 @@ Produce exactly one JSON object with the following structure. Do not wrap it in 
 Markdown code fence.
 
 {
-  "schema_version": "task_config.v1",
+  "schema_version": "task_config.v2",
   "planning": {
     "information_sources": ["task_goal"],
     "task_goal_sufficient": true,
@@ -81,9 +81,8 @@ Markdown code fence.
       "example": "one category-valid example, not an episode prediction",
       "action_name": "exact action name from the action-candidate resource",
       "acceptance": {
-        "completed": "observable success standard",
-        "incomplete": "ongoing or insufficient-evidence standard",
-        "failed": "observable failed or unrecoverable standard"
+        "success_conditions": ["one task-specific observable requirement"],
+        "failure_cases": [{"id": "task_wrong_target", "condition": "observable task-specific failure"}]
       }
     }
   ],
@@ -233,7 +232,7 @@ If writing fails, return only:
 Do not include analysis, reasoning, comments, or Markdown."""
 
 
-_DIRECT_JSON_DELIVERY_INSTRUCTIONS = """Return the complete task_config.v1 JSON
+_DIRECT_JSON_DELIVERY_INSTRUCTIONS = """Return the complete task_config.v2 JSON
 object itself. No filesystem write tool is available or required; the trusted
 harness validates and persists the returned object. Do not return a write
 acknowledgement. Do not include analysis, reasoning, comments, or Markdown."""
@@ -339,17 +338,19 @@ Critical context-inference task:
   keyframes. Do not add them merely because the output schema permits them.
 
 Every subgoal entry must have one unique stable snake_case subgoal_key, map to
-exactly one action from the action-candidate resource, and define exactly three
-verification states. A subgoal_key identifies one reusable semantic subgoal and
-must never map to different actions conditionally. Split action variants into
-different keys.
-- completed: positive evidence that the subgoal succeeded;
-- incomplete: execution is still ongoing or available evidence is insufficient;
-- failed: positive evidence of a failed or unrecoverable outcome.
-Do not use NA, unknown, ambiguous, or insufficient_info as a fourth status. A robot
-stopping, a gripper merely closing, or an action returning without error is not by
-itself proof of completion. Convert learned notes such as 'the object must be
-visibly lifted' into operational, observable acceptance criteria.
+exactly one action from the action-candidate resource, and define acceptance.
+Split action variants into different keys. Acceptance contains exactly two arrays:
+- success_conditions: one observable, necessary task-specific condition per string.
+  Include target identity, destination or relevant ordering when required.
+- failure_cases: objects with a unique snake_case id prefixed task_ and one
+  observable failure in condition. Reserve other for runtime use.
+Use [] for a category without extra requirements. The harness injects standard
+action effects, errors and visual guidance for the executed action, including
+physical holding, lift, empty grasp, slip and wrong object for pickups.
+Do not restate them. Do not write a separate in_progress criterion. Never require
+a future action, a keyframe save or all camera views to prove a physical outcome.
+Use template arguments for variable identities. Track any state that must persist
+only until its intended release. An action ending alone never proves success.
 Use the representative task-goal examples to create realistic reusable subgoal templates
 and examples, but do not copy an example goal as an episode-specific ordered plan.
 
@@ -409,8 +410,8 @@ Runtime VLM grounding:
 
 The config must contain complete task-specific prompts for the first in-task
 planning call and for later combined verification-and-planning calls. Complete
-means the prompts can be sent to a VLM after replacing their placeholders; do not
-write 'use the standard prompt', refer to this init prompt, or omit output rules.
+means runnable after runtime sections and placeholders are supplied. Do not
+refer to this init prompt or omit the required output fields.
 
 Runtime-placeholder contract (an exact source-dependent API):
 - Use only the conditional placeholder sets specified below. Do not add, remove,
@@ -471,11 +472,7 @@ Runtime-placeholder contract (an exact source-dependent API):
   {{recent_observations}}, {{current_observation}}, and
   {{current_subgoal_sequence}}. Label subgoal-start as the pre-action baseline,
   recent_observations as chronological sliding-window process evidence excluding
-  the final frame, and current_observation as the final post-action outcome. Require
-  verification to use process and outcome together: current does not replace the
-  sliding window, and final occlusion or disappearance does not erase a transition
-  positively shown by the sliding window. Require description to state the visible
-  final outcome and include process evidence when needed to explain it. When
+  the final frame, and current_observation as the final post-action outcome. When
   keyframes is non-empty it must additionally contain {{keyframe_policy}} and
   {{saved_keyframe}}; the exact save condition comes directly from task config and
   saved evidence is a direct planning input. When
@@ -485,12 +482,12 @@ Runtime-placeholder contract (an exact source-dependent API):
   supplied nor permitted as a placeholder or requested input. The prompt must
   perform verification from the supplied visual observations and next-subgoal
   planning in one call. When keyframes is empty, require JSON with exactly status,
-  description, next_subgoal_key, next_subgoal, arguments, and grounding. When
+  failure_id, description, next_subgoal_key, next_subgoal, arguments, and grounding. When
   keyframes is non-empty, require exactly those fields plus keyframe_save. On every
   keyframe-task call, inspect both the sliding-window observations and current
   observation against save_when in the supplied keyframe_policy object. Save as
   soon as an eligible candidate is supplied: return its exact observation ID in
-  keyframe_save in that same call, even if the action is still incomplete or
+  keyframe_save in that same call, even if the action is still in_progress or
   the cue has disappeared by the final observation. For a single policy, choose
   the earliest supplied frame that meets the full condition. Return null only
   when no eligible candidate exists or the applicable policy is complete.
@@ -500,22 +497,19 @@ Runtime-placeholder contract (an exact source-dependent API):
   reached. When a supplied candidate first satisfies stop_when, retain that terminal
   observation if capacity remains and then close the policy. Existing saved sequence
   evidence alone is not a reason to return null while that policy remains open.
-  status must be
-  completed, incomplete, or failed; description must contain only concise observable
-  evidence for that status. When keyframe_save is non-null and save_description is
-  true, description must also include the visible facts requested by the matching
-  description_instruction. If status is incomplete, the next key, text, and
-  arguments must retain the current subgoal. If completed, advance according to the
-  embedded planning policy and completed-subgoal history. If failed, select an embedded,
-  trusted retry or recovery when the task remains recoverable; otherwise return STOP
-  as both next_subgoal_key and next_subgoal with empty arguments. The VLM must never
-  output action_name; the harness resolves both action and acceptance criteria from
-  the selected key.
+  List the status values completed, in_progress, failed in the system output rules.
+  Runtime supplies the shared evidence, verdict, failure_id, continuation, recovery,
+  STOP and grounding rules. Do not repeat these or the acceptance conditions.
+  Specify task-specific evidence cues, target identity, how to advance from completed
+  history, valid recovery options and when the task ends. Keep the user template
+  focused on labeled inputs. When saving a keyframe with save_description true,
+  require description to include the visible facts requested by description_instruction.
+  The VLM must never output action_name.
 - In followup_planning, {{task_state}} is deliberately not the internal persisted
   task-state object. It is only the ordered JSON list of previously completed
   subgoal text strings, oldest to newest. The current subgoal is supplied separately
-  through {{current_subgoal}} and must not be duplicated in that list. Incomplete
-  and failed attempts are not entries. Both the follow-up system prompt and user
+  through {{current_subgoal}} and must not be duplicated in that list. Attempts marked
+  in_progress or failed are not entries. Both the follow-up system prompt and user
   template must make this minimal meaning explicit. The follow-up system prompt
   must include this exact sentence: ``The task_state input contains only an ordered
   JSON list of previously completed subgoal texts; it never contains grounding
@@ -607,7 +601,7 @@ DIRECT_INIT_SYSTEM_PROMPT_WITHOUT_TASK_CONFIG_EXAMPLE = _build_init_system_promp
 ON_DEMAND_INIT_SYSTEM_PROMPT = _build_init_system_prompt(
     _ON_DEMAND_EXAMPLE_RESOURCE_INSTRUCTIONS,
     "On each turn, return exactly one JSON object. Use read_example as your first response. "
-    "After receiving at least one exemplar, return the complete task_config.v1 JSON or request "
+    "After receiving at least one exemplar, return the complete task_config.v2 JSON or request "
     "additional unread examples. Do not combine the two forms. "
     "The harness validates and persists the final config. Do not include markdown or commentary.",
 )
@@ -651,7 +645,7 @@ Available tools:
 
 Read the action catalog, then the Markdown example index, then the applicable
 structural JSON examples. Generate one independent JSON object matching
-the task_config.v1 contract, write it to the exact output path, and return only the
+the task_config.v2 contract, write it to the exact output path, and return only the
 write acknowledgement.
 """
 
@@ -668,7 +662,7 @@ Available tools:
 - resource-reading tool: {read_tool_name}
 - task-config writing tool: {write_tool_name}
 
-Read the action resource, generate one JSON object matching the task_config.v1
+Read the action resource, generate one JSON object matching the task_config.v2
 contract without consulting a task-config example, write it to the exact output
 path, and return only the write acknowledgement.
 """
@@ -679,21 +673,21 @@ DIRECT_INIT_USER_TEMPLATE_WITH_TASK_CONFIG_EXAMPLE = _INIT_USER_INPUTS + """
 The complete action catalog, example index, and candidate configs are embedded below
 as data. Infer the needed sources independently of the example set. When needed,
 use complementary structure from multiple examples. Return one complete
-task_config.v1 JSON object.
+task_config.v2 JSON object.
 """
 
 
 DIRECT_INIT_USER_TEMPLATE_WITHOUT_TASK_CONFIG_EXAMPLE = _INIT_USER_INPUTS + """
 
 The complete action catalog is embedded below as data. Generate the config without
-consulting a task-config example and return one complete task_config.v1 JSON object.
+consulting a task-config example and return one complete task_config.v2 JSON object.
 """
 
 
 ON_DEMAND_INIT_USER_TEMPLATE = _INIT_USER_INPUTS + """
 
 Use the selection index below to choose at least one relevant example. Respond first
-with a read_example request. Wait for the exemplar before generating task_config.v1.
+with a read_example request. Wait for the exemplar before generating task_config.v2.
 """
 
 

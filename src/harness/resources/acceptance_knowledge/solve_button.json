@@ -1,0 +1,20 @@
+{
+  "action_name": "solve_button",
+  "success_conditions": [
+    "The intended button completes a visible press cycle.",
+    "The gripper withdraws."
+  ],
+  "failure_cases": [
+    {
+      "id": "missed_button",
+      "condition": "The gripper visibly misses the button or passes without actuating it."
+    },
+    {
+      "id": "wrong_button",
+      "condition": "A different button is actuated."
+    }
+  ],
+  "visual_guidance": [
+    "Check contact, depression or an unambiguous trigger effect, then withdrawal. A resting cap in the final frame alone settles neither outcome."
+  ]
+}

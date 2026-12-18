@@ -72,11 +72,12 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         contracts = {action["name"]: action["perception"] for action in catalog["actions"]}
         rendered = render_followup_output(config["subgoals"], contracts.__getitem__, uses_keyframes=False)
 
-        self.assertIn('top-level status to "completed", "incomplete", or "failed"', rendered)
+        self.assertIn('top-level status to "completed", "in_progress", or "failed"', rendered)
         self.assertIn('Use "ok", "ambiguous", and "not_required" only in grounding.status', rendered)
         example = json.loads(rendered.splitlines()[-1])
         self.assertEqual(example["next_subgoal_key"], "put_into_bin")
         self.assertEqual(example["status"], "completed")
+        self.assertIsNone(example["failure_id"])
         self.assertEqual(example["grounding"], {"status": "not_required", "image_ref": None, "targets": {}})
 
     def test_followup_example_keeps_keyframe_field(self) -> None:
@@ -172,7 +173,7 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         self.assertNotIn("Use the provided read tool", system)
         self.assertNotIn("call the provided write tool", system)
         self.assertNotIn("Available tools:", user)
-        self.assertIn("Return the complete task_config.v1 JSON", system)
+        self.assertIn("Return the complete task_config.v2 JSON", system)
         self.assertIn("No filesystem write tool is available", system)
 
     def test_direct_prompt_embeds_all_required_resources(self) -> None:
@@ -301,7 +302,9 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         self.assertEqual(policy["frame_count"], 1)
         self.assertIsNone(policy["stop_when"])
         press = next(item for item in config["subgoals"] if item["subgoal_key"] == "press_button")
-        criteria = " ".join(press["acceptance"].values()).casefold()
+        resolver = SubgoalResolver(config, {action["name"] for action in catalog["actions"]})
+        resolved = resolver.resolve(subgoal_key=press["subgoal_key"], subgoal=press["template"], arguments={})
+        criteria = " ".join(resolved.acceptance["success_conditions"]).casefold()
         self.assertIn("visible press cycle", criteria)
         self.assertIn("gripper withdraws", criteria)
         self.assertNotIn("highlight", criteria)
@@ -399,10 +402,10 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         self.assertIn("not a task, action or destination", system)
         self.assertIn("Apply the pattern to the current task", user)
         self.assertIn("Your first reply must be a single read request", system)
-        self.assertIn("before generating task_config.v1", user)
+        self.assertIn("before generating task_config.v2", user)
         self.assertNotIn("README.md", user)
         self.assertNotIn("task_goal_plus_keyframes.json", user)
-        self.assertNotIn('"schema_version":"task_config.v1"', user)
+        self.assertNotIn('"schema_version":"task_config.v2"', user)
 
     def test_on_demand_reads_only_requested_examples_and_validates_final_config(self) -> None:
         from harness import init_planning

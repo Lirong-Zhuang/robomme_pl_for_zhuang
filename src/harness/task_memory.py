@@ -26,11 +26,15 @@ from datetime import timezone
 from pathlib import Path
 from typing import Any
 
+from .acceptance import NON_REPEATABLE_RELEASE_ACTIONS
+from .acceptance import acceptance_templates
+from .acceptance import compose_acceptance
+from .acceptance import render_acceptance
+from .acceptance import validate_failure_id
 from .grounding import normalize_vlm_grounding
 
 
-_ACCEPTANCE_STATES = {"completed", "incomplete", "failed"}
-_FOLLOWUP_STATUSES = _ACCEPTANCE_STATES
+_FOLLOWUP_STATUSES = {"completed", "in_progress", "failed"}
 _SUBGOAL_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 _STOP_KEY = "STOP"
 _STOP_TEXT = "STOP"
@@ -45,6 +49,7 @@ _FIRST_PLAN_FIELDS = {
 }
 _FOLLOWUP_FIELDS = {
     "status",
+    "failure_id",
     "description",
     "next_subgoal_key",
     "next_subgoal",
@@ -56,12 +61,13 @@ _FOLLOWUP_STATUS_ALIASES = {
     "complete": "completed",
     "done": "completed",
     "success": "completed",
-    "ongoing": "incomplete",
-    "pending": "incomplete",
-    "not_completed": "incomplete",
-    "ambiguous": "incomplete",
-    "uncertain": "incomplete",
-    "unknown": "incomplete",
+    "incomplete": "in_progress",
+    "ongoing": "in_progress",
+    "pending": "in_progress",
+    "not_completed": "in_progress",
+    "ambiguous": "in_progress",
+    "uncertain": "in_progress",
+    "unknown": "in_progress",
     "failure": "failed",
 }
 
@@ -112,7 +118,7 @@ def _normalized_text(value: str) -> str:
 def _verified_followup_status(value: Any) -> str:
     if not isinstance(value, str) or value not in _FOLLOWUP_STATUSES:
         raise ValueError(
-            f"invalid follow-up status: {value!r}; top-level status must be completed, incomplete, or failed. "
+            f"invalid follow-up status: {value!r}; top-level status must be completed, in_progress, or failed. "
             "Use ok only in grounding.status."
         )
     return value
@@ -148,7 +154,7 @@ class ResolvedSubgoal:
     subgoal: str
     arguments: dict[str, Any]
     action_name: str
-    acceptance: dict[str, str]
+    acceptance: dict[str, list]
 
     def planner_payload(self) -> dict[str, Any]:
         return {
@@ -173,6 +179,8 @@ class SubgoalResolver:
         task_config: Mapping[str, Any],
         allowed_action_names: set[str],
     ) -> None:
+        if task_config.get("schema_version") != "task_config.v2":
+            raise ValueError("expected task_config.v2; regenerate legacy task configs with Init Planning")
         if not allowed_action_names:
             raise ValueError("allowed_action_names must not be empty")
 
@@ -209,23 +217,8 @@ class SubgoalResolver:
                     f"subgoal {key!r} uses untrusted action {action_name!r}"
                 )
 
-            acceptance = raw_spec.get("acceptance")
-            if not isinstance(acceptance, Mapping) or set(acceptance) != _ACCEPTANCE_STATES:
-                raise ValueError(
-                    f"subgoal {key!r} acceptance must define exactly "
-                    "completed, incomplete, and failed"
-                )
-            normalized_acceptance = {
-                state: _required_string(
-                    f"subgoals[{index}].acceptance.{state}",
-                    acceptance[state],
-                )
-                for state in sorted(_ACCEPTANCE_STATES)
-            }
-            argument_names = _template_fields(
-                template,
-                *normalized_acceptance.values(),
-            )
+            normalized_acceptance = compose_acceptance(action_name, raw_spec.get("acceptance"))
+            argument_names = _template_fields(template, *acceptance_templates(normalized_acceptance))
 
             self._by_key[key] = {
                 "subgoal_key": key,
@@ -293,10 +286,7 @@ class SubgoalResolver:
             )
         try:
             expected_text = spec["template"].format_map(normalized_arguments)
-            acceptance = {
-                state: criterion.format_map(normalized_arguments)
-                for state, criterion in spec["acceptance"].items()
-            }
+            acceptance = render_acceptance(spec["acceptance"], normalized_arguments)
         except KeyError as error:
             missing = error.args[0]
             raise ValueError(
@@ -585,6 +575,8 @@ class TaskMemory:
         )
         if self.uses_keyframes:
             expected_fields.add(_KEYFRAME_SAVE_FIELD)
+        if not first_plan and "failure_id" not in output:
+            raise ValueError("follow-up requires failure_id (JSON null unless failed)")
         output = {key: output.get(key) for key in expected_fields}
         if self.uses_keyframes:
             selected_keyframe = output.get(_KEYFRAME_SAVE_FIELD)
@@ -606,9 +598,30 @@ class TaskMemory:
                 normalized_status,
             )
         if not first_plan:
-            _verified_followup_status(output.get("status"))
-
-        if first_plan:
+            status = _verified_followup_status(output.get("status"))
+            current = self.current_execution()
+            if current is None:
+                raise RuntimeError("cannot verify after STOP")
+            self._validate_verdict(status, output["failure_id"], current)
+            if status == "in_progress":
+                # Restoring the current subgoal must not reassign another target's
+                # point to it. Let normal grounding validation request a fresh point.
+                proposed_text = output.get("next_subgoal")
+                target_changed = (
+                    self._canonical_subgoal_key(output.get("next_subgoal_key")) != current["subgoal_key"]
+                    or output.get("arguments") != current["arguments"]
+                    or (
+                        isinstance(proposed_text, str)
+                        and _normalized_text(proposed_text) != _normalized_text(current["subgoal"])
+                    )
+                )
+                grounding = output.get("grounding")
+                if target_changed and isinstance(grounding, Mapping) and grounding.get("targets"):
+                    output["grounding"] = {"status": "ambiguous", "image_ref": "current_front", "targets": {}}
+                output["next_subgoal_key"] = current["subgoal_key"]
+                output["next_subgoal"] = current["subgoal"]
+                output["arguments"] = current["arguments"]
+        else:
             sequence = output.get("subgoal_sequence")
             if not isinstance(sequence, list):
                 raise ValueError("subgoal_sequence must be a list")
@@ -633,14 +646,6 @@ class TaskMemory:
                 output["next_subgoal_key"] = first["subgoal_key"]
                 output["next_subgoal"] = first["subgoal"]
                 output["arguments"] = first["arguments"]
-
-        if not first_plan and output.get("status") == "incomplete":
-            current = self.current_execution()
-            if current is None:
-                raise RuntimeError("incomplete follow-up has no current subgoal")
-            output["next_subgoal_key"] = current["subgoal_key"]
-            output["next_subgoal"] = current["subgoal"]
-            output["arguments"] = current["arguments"]
 
         next_key = self._canonical_subgoal_key(output.get("next_subgoal_key"))
         output["next_subgoal_key"] = next_key
@@ -824,6 +829,16 @@ class TaskMemory:
         self.state_store.save(state)
         return event
 
+    @staticmethod
+    def _validate_verdict(status: str, failure_id: Any, execution: Mapping[str, Any]) -> None:
+        validate_failure_id(status, failure_id, execution["acceptance"])
+        if status == "in_progress" and execution["action_name"] in NON_REPEATABLE_RELEASE_ACTIONS:
+            raise ValueError(
+                "Non-repeatable release: recheck the same process and final views without another "
+                "movement. Confirm a visible release at the destination or report a visible failure "
+                "and recovery. Do not invent a verdict if evidence is still insufficient."
+            )
+
     def commit_followup(
         self,
         planner_output: Mapping[str, Any],
@@ -836,7 +851,7 @@ class TaskMemory:
         if set(planner_output) != expected_fields:
             suffix = ", and keyframe_save" if self.uses_keyframes else ""
             raise ValueError(
-                "follow-up output must contain exactly status, description, "
+                "follow-up output must contain exactly status, failure_id, description, "
                 f"next_subgoal_key, next_subgoal, arguments, grounding{suffix}"
             )
         keyframe_save = self._keyframe_selection(planner_output)
@@ -856,12 +871,14 @@ class TaskMemory:
             arguments=current.get("arguments", {}),
         )
 
-        if status == "incomplete":
+        failure_id = planner_output["failure_id"]
+        self._validate_verdict(status, failure_id, current_resolved.execution_payload())
+        if status == "in_progress":
             if next_resolved is None:
-                raise ValueError("incomplete status cannot transition to STOP")
+                raise ValueError("in_progress status cannot transition to STOP")
             if next_resolved.planner_payload() != current_resolved.planner_payload():
                 raise ValueError(
-                    "incomplete status must retain the current subgoal and arguments"
+                    "in_progress status must retain the current subgoal and arguments"
                 )
 
         next_instance = self._transition_state(
@@ -876,6 +893,7 @@ class TaskMemory:
             subgoal_id=current["instance_id"],
             subgoal_key=current["subgoal_key"],
             status=status,
+            failure_id=failure_id,
             description=description,
             next_subgoal=next_instance,
             grounding=grounding,
@@ -885,6 +903,7 @@ class TaskMemory:
             "event_id": event["event_id"],
             "subgoal_id": current["instance_id"],
             "status": status,
+            "failure_id": failure_id,
             "description": description,
         }
         state["event_cursor"] = event["event_id"]
@@ -1321,7 +1340,7 @@ class TaskMemory:
         plan = state["plan"]
         current_index = plan["current_index"]
 
-        if status == "incomplete":
+        if status == "in_progress":
             current["attempt"] += 1
             plan["sequence"][current_index] = current
             state["current_subgoal"] = current
@@ -1395,10 +1414,10 @@ def _template_fields(*templates: str) -> set[str]:
     fields: set[str] = set()
     formatter = string.Formatter()
     for template in templates:
-        for _, field_name, _, _ in formatter.parse(template):
+        for _, field_name, spec, conversion in formatter.parse(template):
             if field_name is None:
                 continue
-            if _SUBGOAL_KEY_PATTERN.fullmatch(field_name) is None:
+            if spec or conversion or _SUBGOAL_KEY_PATTERN.fullmatch(field_name) is None:
                 raise ValueError(
                     f"template placeholder must be a simple snake_case name: "
                     f"{field_name!r}"

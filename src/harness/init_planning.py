@@ -72,7 +72,7 @@ KEYFRAME_EVIDENCE_FINAL_CHECK = (
     "Include a sequence only if the current task text separately describes what moves or changes "
     "after the initial event and multiple times must be retained to resolve the target. "
     "Apply the same restriction to capture conditions and ordering rules. "
-    "Return the complete task_config.v1 JSON."
+    "Return the complete task_config.v2 JSON."
 )
 REQUIRED_TOP_LEVEL_FIELDS = {
     "schema_version",
@@ -226,7 +226,7 @@ def build_init_planning_messages(
         final_check = KEYFRAME_EVIDENCE_FINAL_CHECK.replace(
             "Read the current task description and operational notes again after reading the examples. ",
             "Before returning the final config, recheck the current task description and operational notes. ",
-        ).removesuffix("Return the complete task_config.v1 JSON.")
+        ).removesuffix("Return the complete task_config.v2 JSON.")
         messages[1]["content"] += final_check
         evidence_constraint = evidence_constraint.replace("Before returning the JSON", "In the final task config")
     elif use_examples:
@@ -387,12 +387,9 @@ def _runtime_user_sections(phase: str, *, uses_video: bool, uses_keyframes: bool
             "Chronological process observations, excluding the final frame\n{recent_observations}",
             "Final post-action observation\n{current_observation}",
             "Current subgoal sequence or known prefix\n{current_subgoal_sequence}",
-            "Verify from the process and final observations together, describe the visible outcome, "
-            "and select the next active subgoal. Use completed, incomplete, or failed for status. "
-            "Keep the current subgoal and arguments on incomplete. To stop, use STOP for both "
-            "next-subgoal fields, with empty arguments and no grounding targets.",
+            "Use completed, in_progress, or failed for status.",
         ))
-        fields = "status, description, next_subgoal_key, next_subgoal, arguments, and grounding"
+        fields = "status, failure_id, description, next_subgoal_key, next_subgoal, arguments, and grounding"
     if uses_keyframes:
         sections.append(
             "If the active policy can accept an eligible frame, return its exact supplied observation "
@@ -417,8 +414,8 @@ def validate_task_config(
             "task config top-level fields mismatch; "
             f"expected={sorted(REQUIRED_TOP_LEVEL_FIELDS)}, got={sorted(config)}"
         )
-    if config.get("schema_version") != "task_config.v1":
-        raise ValueError("task config schema_version must be task_config.v1")
+    if config.get("schema_version") != "task_config.v2":
+        raise ValueError("task config schema_version must be task_config.v2")
     if action_catalog.get("schema_version") != "action_catalog.v2":
         raise ValueError("init planning requires action_catalog.v2")
     actions = action_catalog.get("actions")
@@ -509,6 +506,11 @@ def validate_task_config(
         system_prompt = prompt["system_prompt"]
         if not isinstance(system_prompt, str) or not system_prompt.strip():
             raise ValueError(f"{name} system_prompt must be non-empty text")
+        if name == "followup_planning":
+            if "failure_id" not in text or "in_progress" not in text:
+                raise ValueError("followup_planning must specify failure_id and in_progress in the v2 output")
+            if re.search(r"\b(?:completed,\s*|(?:status is|if)\s+)incomplete\b", text):
+                raise ValueError("use in_progress instead of the legacy incomplete status")
         # The runtime supplies the grounding section and task_state wording.
         tokens = set(re.findall(r"\b[a-z][a-z0-9_]*\b", system_prompt))
         if tokens & subgoal_keys != subgoal_keys:

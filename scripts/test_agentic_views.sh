@@ -8,7 +8,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 fail() { echo "ERROR: $*" >&2; exit 2; }
 EXPERIMENT="${EXPERIMENT:-view_test_4}"
 [[ $EXPERIMENT =~ ^[a-zA-Z0-9_-]+$ ]] || fail "Invalid experiment name"
-export SAVE_DIR="${SAVE_DIR:-runs/evaluation/agentic_v1}/$EXPERIMENT"
+export SAVE_DIR="${SAVE_DIR:-runs/evaluation/agentic_v1.1}/$EXPERIMENT"
 export SHARED_INIT_DIR="$SAVE_DIR"
 
 # A dash inherits Eval's default. Group 0 passes no camera overrides.

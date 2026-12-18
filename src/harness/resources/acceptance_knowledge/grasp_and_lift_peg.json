@@ -1,0 +1,30 @@
+{
+  "action_name": "grasp_and_lift_peg",
+  "success_conditions": [
+    "The gripper still physically holds the peg at the end.",
+    "The peg has lifted clear of its support."
+  ],
+  "failure_cases": [
+    {
+      "id": "empty_grasp",
+      "condition": "The gripper lifts away empty while the peg stays on its support."
+    },
+    {
+      "id": "slip",
+      "condition": "The object moves with the gripper, then falls away and remains lost."
+    },
+    {
+      "id": "wrong_object",
+      "condition": "The gripper holds a clearly different object."
+    },
+    {
+      "id": "displacement",
+      "condition": "Contact pushes the object aside and leaves it unheld."
+    }
+  ],
+  "visual_guidance": [
+    "Compare motion relative to the fingers and support across time. Check lift in the overall view and finger contact in the wrist view when available.",
+    "Wrist-view overlap or closing fingers alone cannot prove grasp. Occlusion alone cannot prove loss.",
+    "Check the peg body and its ends for separation from the table."
+  ]
+}

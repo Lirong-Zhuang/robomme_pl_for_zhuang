@@ -1,0 +1,19 @@
+{
+  "action_name": "solve_pattern_direction",
+  "success_conditions": [
+    "The stick reaches the adjacent grid target in the requested direction."
+  ],
+  "failure_cases": [
+    {
+      "id": "wrong_direction",
+      "condition": "The stick moves toward another direction."
+    },
+    {
+      "id": "wrong_distance",
+      "condition": "The stick visibly stops short or skips the adjacent target."
+    }
+  ],
+  "visual_guidance": [
+    "Compare the start and end grid positions in the robot frame."
+  ]
+}

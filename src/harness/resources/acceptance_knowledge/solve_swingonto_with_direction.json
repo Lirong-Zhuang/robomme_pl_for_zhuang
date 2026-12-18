@@ -1,0 +1,20 @@
+{
+  "action_name": "solve_swingonto_with_direction",
+  "success_conditions": [
+    "The mounted stick reaches the requested side target.",
+    "It circles the obstacle in the specified direction."
+  ],
+  "failure_cases": [
+    {
+      "id": "wrong_direction",
+      "condition": "The path circles the obstacle the other way."
+    },
+    {
+      "id": "wrong_target",
+      "condition": "The stick ends on a different target."
+    }
+  ],
+  "visual_guidance": [
+    "Use process frames for the path. An endpoint alone cannot establish direction."
+  ]
+}

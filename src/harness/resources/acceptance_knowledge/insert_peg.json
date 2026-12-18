@@ -1,0 +1,24 @@
+{
+  "action_name": "insert_peg",
+  "success_conditions": [
+    "The free peg end enters the intended opening.",
+    "Insertion follows the requested side."
+  ],
+  "failure_cases": [
+    {
+      "id": "missed_opening",
+      "condition": "The tip visibly stops outside the opening."
+    },
+    {
+      "id": "wrong_side",
+      "condition": "The peg enters from another side."
+    },
+    {
+      "id": "slip",
+      "condition": "The peg drops before insertion."
+    }
+  ],
+  "visual_guidance": [
+    "Check the tip against the opening across views. Projected overlap alone cannot prove entry."
+  ]
+}
