@@ -17,32 +17,37 @@ The current workflow has three stages:
    action candidates, learned operational notes, and a Task Config package. It
    generates a category-level `task_config.v2` and initializes `Task_log`; it
    does not assume an episode-specific task goal.
-2. **In-Task Verification** reads the active Task Config and Task Log, evaluates
-   the current subgoal from the configured observation window, and records the
-   result and relevant state changes.
-3. **In-Task Planning** receives the task goal and observations after environment
-   reset. Its first call generates the concrete episode subgoal sequence; later
-   calls select or regenerate the next subgoal and bind it to a trusted action
-   before grounding and execution.
+2. **In-Task Verification** evaluates the executed subgoal from its acceptance
+   checks and observation window. It returns evidence, status and failure ID.
+3. **In-Task Planning** creates the first plan after reset. Each later planning
+   request consumes the verified result, history and live scene. The harness
+   validates the next selection and commits the transition once.
 
-### Agentic v1.1 acceptance
+### Agentic v1.2 development plan
 
-The default evaluation is `runs/evaluation/agentic_v1.1/test_v1.1.0`. Generate
-fresh `task_config.v2` files for this version. Old v1 runs remain separate.
-The figure above predates the three-state verification rules.
+See the [v1.2 development plan](docs/agentic_v1.2_plan.md) for the comparison
+protocol, logging layout and proposed work on conditional planning, recovery,
+smaller verifiers and asynchronous execution. Only the two-request split is
+active in v1.2.0. Verification and planning use the same model instance.
+
+The default run is `runs/evaluation/agentic_v1.2/test_v1.2.0`. Generate fresh
+`task_config.v2` files for the split follow-up contract. The figure above
+predates the three-state verification rules.
+
+### Acceptance inherited from v1.1
 
 - Init supplies only task-specific `success_conditions` and `failure_cases`.
   Each case contains an `id` and an observable `condition`. Both arrays may
   be empty when the action already specifies everything needed.
 - The harness adds the executed action's checks and visual guidance from
   [acceptance_knowledge](src/harness/resources/acceptance_knowledge/).
-  Only the resulting current criteria are sent to follow-up planning.
+  The verifier receives the resulting checks for the current subgoal.
 - The VLM reports `completed` when all necessary conditions hold, `failed`
   for a demonstrated unresolved failure and `in_progress` otherwise.
   The latter retains the current step for another attempt. For a release, the
   evaluator requests correction on the same evidence without re-execution.
   Exhausting the correction budget ends the episode with an error.
-- Follow-up JSON includes `failure_id`. A failed attempt uses a current case
+- Verifier JSON includes `failure_id`. A failed attempt uses a current case
   ID or `other` for an unlisted failure. Other statuses use JSON null.
   Check `episodes.jsonl`, `task_events.jsonl` and `last_verification`
   for the verdict and evidence. The run configuration pins the knowledge
@@ -288,7 +293,7 @@ The bar reports only the task name, completed/total episodes, and percentage;
 separate status lines report init planning, in-task planning, execution, and
 verification transitions.
 Detailed evaluator output is redirected to
-`runs/evaluation/agentic_v1.1/server_logs/<run-name>_eval.log`. Each task/repeat
+`runs/evaluation/agentic_v1.2/server_logs/<run-name>_eval.log`. Each task/repeat
 stores the exact overall/wrist request images under `images/ep_<id>/`, annotated
 rollout videos under `videos/`, and one complete raw/parsed VLM trace per episode
 under `vlm_logs/`. Tasks that receive a pre-recorded demonstration additionally

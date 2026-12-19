@@ -115,15 +115,14 @@ _FOLLOWUP_PLANNING_PLACEHOLDERS = {
     "{task_state}",
     "{current_subgoal_key}",
     "{current_subgoal}",
-    "{acceptance_criteria}",
-    "{verification_parameters}",
-    "{subgoal_start_observations}",
-    "{recent_observations}",
+    "{verification_result}",
+    "{current_observation}",
     "{current_subgoal_sequence}",
 }
 _KEYFRAME_FOLLOWUP_PLACEHOLDERS = {
     *_FOLLOWUP_PLANNING_PLACEHOLDERS,
-    "{current_observation}",
+    "{subgoal_start_observations}",
+    "{recent_observations}",
     "{keyframe_policy}",
     "{saved_keyframe}",
 }

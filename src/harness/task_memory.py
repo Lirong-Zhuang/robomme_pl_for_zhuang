@@ -590,20 +590,13 @@ class TaskMemory:
                 selected_keyframe = selected_keyframe.strip()
                 output[_KEYFRAME_SAVE_FIELD] = selected_keyframe or None
 
-        status = output.get("status")
-        if isinstance(status, str):
-            normalized_status = self._normalized_token(status)
-            output["status"] = _FOLLOWUP_STATUS_ALIASES.get(
-                normalized_status,
-                normalized_status,
-            )
         if not first_plan:
-            status = _verified_followup_status(output.get("status"))
             current = self.current_execution()
             if current is None:
                 raise RuntimeError("cannot verify after STOP")
-            self._validate_verdict(status, output["failure_id"], current)
-            if status == "in_progress":
+            verdict = {name: output[name] for name in ("description", "status", "failure_id")}
+            output.update(self.canonicalize_verification(verdict, current))
+            if output["status"] == "in_progress":
                 # Restoring the current subgoal must not reassign another target's
                 # point to it. Let normal grounding validation request a fresh point.
                 proposed_text = output.get("next_subgoal")
@@ -829,14 +822,33 @@ class TaskMemory:
         self.state_store.save(state)
         return event
 
+    @classmethod
+    def canonicalize_verification(
+        cls, verdict: Mapping[str, Any], execution: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Validate without changing the execution pointer or recording a completion."""
+        if set(verdict) != {"description", "status", "failure_id"}:
+            raise ValueError("verification requires exactly description, status and failure_id")
+        status = verdict["status"]
+        if isinstance(status, str):
+            token = cls._normalized_token(status)
+            status = _FOLLOWUP_STATUS_ALIASES.get(token, token)
+        status = _verified_followup_status(status)
+        cls._validate_verdict(status, verdict["failure_id"], execution)
+        return {
+            "description": _required_string("description", verdict["description"]),
+            "status": status,
+            "failure_id": verdict["failure_id"],
+        }
+
     @staticmethod
     def _validate_verdict(status: str, failure_id: Any, execution: Mapping[str, Any]) -> None:
         validate_failure_id(status, failure_id, execution["acceptance"])
         if status == "in_progress" and execution["action_name"] in NON_REPEATABLE_RELEASE_ACTIONS:
             raise ValueError(
                 "Non-repeatable release: recheck the same process and final views without another "
-                "movement. Confirm a visible release at the destination or report a visible failure "
-                "and recovery. Do not invent a verdict if evidence is still insufficient."
+                "movement. Confirm a visible release at the destination or report a visible failure."
+                " Do not invent a verdict if evidence is still insufficient."
             )
 
     def commit_followup(

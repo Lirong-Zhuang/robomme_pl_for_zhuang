@@ -91,10 +91,7 @@ FOLLOWUP_PLACEHOLDERS = {
     "{task_state}",
     "{current_subgoal_key}",
     "{current_subgoal}",
-    "{acceptance_criteria}",
-    "{verification_parameters}",
-    "{subgoal_start_observations}",
-    "{recent_observations}",
+    "{verification_result}",
     "{current_observation}",
     "{current_subgoal_sequence}",
 }
@@ -380,23 +377,27 @@ def _runtime_user_sections(phase: str, *, uses_video: bool, uses_keyframes: bool
         fields = "subgoal_sequence, next_subgoal_key, next_subgoal, arguments, and grounding"
     else:
         sections.extend((
-            "Previously completed subgoal texts\n{task_state}",
-            "Current subgoal\nKey: {current_subgoal_key}\nText: {current_subgoal}\n"
-            "Acceptance: {acceptance_criteria}\nVerification: {verification_parameters}",
-            "Pre-action baseline\n{subgoal_start_observations}",
-            "Chronological process observations, excluding the final frame\n{recent_observations}",
-            "Final post-action observation\n{current_observation}",
+            "Previously completed subgoal texts before this attempt\n{task_state}",
+            "Executed subgoal\nKey: {current_subgoal_key}\nText: {current_subgoal}",
+            "Final verification_result for this attempt\n{verification_result}",
             "Current subgoal sequence or known prefix\n{current_subgoal_sequence}",
-            "Use completed, in_progress, or failed for status.",
         ))
-        fields = "description, status, failure_id, next_subgoal_key, next_subgoal, arguments, and grounding"
+        if uses_keyframes:
+            sections.extend((
+                "Pre-action baseline for capture\n{subgoal_start_observations}",
+                "Chronological process frames for capture\n{recent_observations}",
+            ))
+        sections.append("Current post-action observation\n{current_observation}")
+        fields = "next_subgoal_key, next_subgoal, arguments, and grounding"
     if uses_keyframes:
         sections.append(
             "If the active policy can accept an eligible frame, return its exact supplied observation "
-            "ID as keyframe_save; otherwise return null. In follow-up, use the policy's description "
-            "instruction to describe the saved visual evidence."
+            "ID as keyframe_save. Otherwise return null."
         )
         fields += ", plus keyframe_save"
+        if phase == "followup_planning":
+            fields += " and keyframe_description"
+            sections.append("Describe the selected evidence in keyframe_description or use null if unsaved.")
     return [*sections, f"Return one JSON object with exactly {fields}. Do not output action_name."]
 
 
@@ -507,8 +508,9 @@ def validate_task_config(
         if not isinstance(system_prompt, str) or not system_prompt.strip():
             raise ValueError(f"{name} system_prompt must be non-empty text")
         if name == "followup_planning":
-            if "failure_id" not in text or "in_progress" not in text:
-                raise ValueError("followup_planning must specify failure_id and in_progress in the v2 output")
+            if re.search(r"\b(?:description,\s*status,\s*failure_id|status,\s*failure_id,\s*description)"
+                         r",\s*next_subgoal_key\b", text):
+                raise ValueError("followup_planning must consume verification_result and return only planning fields")
             if re.search(r"\b(?:completed,\s*|(?:status is|if)\s+)incomplete\b", text):
                 raise ValueError("use in_progress instead of the legacy incomplete status")
         # The runtime supplies the grounding section and task_state wording.
@@ -569,6 +571,8 @@ def validate_task_config(
     if uses_keyframes:
         first_expected |= {"{keyframe_policy}", "{saved_keyframe}"}
         followup_expected |= {
+            "{subgoal_start_observations}",
+            "{recent_observations}",
             "{keyframe_policy}",
             "{saved_keyframe}",
         }

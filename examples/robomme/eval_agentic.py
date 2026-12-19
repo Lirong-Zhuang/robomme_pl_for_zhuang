@@ -51,7 +51,6 @@ from harness.grounding.contracts import pack_grasp_repair_grounding
 from harness.grounding.visualization import draw_grounding_overlay
 from harness.grounding_prompt import coordinate_instruction
 from harness.grounding_prompt import grasp_requirements
-from harness.grounding_prompt import normalize_followup_field_order
 from harness.grounding_prompt import render_followup_output
 from harness.grounding_prompt import render_grounding_prompt
 from harness.grounding_prompt import render_subgoal_arguments
@@ -61,6 +60,7 @@ from harness.init_planning import REQUIRED_FOLLOWUP_STATE_PHRASE
 from harness.init_planning import init_prompt_version
 from harness.init_planning import run_init_planning
 from harness.init_planning import validate_task_config
+from harness.prompts.verification import VERIFICATION_PROMPT, verification_template
 from harness.task_memory import SubgoalResolver
 from harness.task_memory import TaskMemory
 from harness.task_memory import followup_verification_parameters
@@ -461,6 +461,8 @@ def _append_vlm_developer_call(
     calls.append(
         {
             "phase": attempt.get("phase", "planning"),
+            **{name: attempt[name] for name in ("decision_index", "vlm_latency_ms", "request_to_json_ms")
+               if name in attempt},
             **first_call_config,
             "frames": {
                 "current_simulator_frame": simulator_frame,
@@ -763,7 +765,7 @@ def _save_followup_observations(
 def _check_followup_images(
     images: list[str], inputs: Mapping[str, Any], steps: int,
 ) -> dict[str, int]:
-    """Audit the actual planner attachments. Saved memory images have separate paths."""
+    """Audit the actual verifier attachments. Saved memory images have separate paths."""
     config = inputs["verification_parameters"]
     available = max(0, steps - 1) // config["interval"]
     actual = {}
@@ -820,23 +822,9 @@ def _render_image_input(value: Any, *, run_dir: Path) -> tuple[str, list[str]]:
     )
 
 
-def _build_planner_messages(
-    task_config: Mapping[str, Any],
-    *,
-    run_dir: Path,
-    prompt_name: str,
-    inputs: Mapping[str, Any],
-    point_coordinate_space: str,
-    contracts: GroundingContractRegistry,
-    resolver: SubgoalResolver,
-) -> tuple[list[dict[str, str]], list[str]]:
-    prompt = task_config["vlm_prompts"][prompt_name]
-    template = prompt["user_prompt_template"]
-    system_prompt = prompt["system_prompt"]
-    first_plan = prompt_name == "first_planning"
-    if not first_plan:
-        template = normalize_followup_field_order(template)
-        system_prompt = normalize_followup_field_order(system_prompt)
+def _render_prompt_inputs(
+    template: str, inputs: Mapping[str, Any], run_dir: Path,
+) -> tuple[str, list[str]]:
     rendered: dict[str, str] = {}
     image_paths: list[str] = []
     formatter = string.Formatter()
@@ -846,9 +834,11 @@ def _build_planner_messages(
             continue
         if field_name not in inputs:
             raise ValueError(f"planner input is missing {field_name!r}")
-        if field_name == "acceptance_criteria":
-            # Text-only criteria are repeated each turn. Avoid indented JSON overhead.
-            rendered[field_name] = json.dumps(inputs[field_name], ensure_ascii=False, separators=(",", ":"))
+        if field_name in {"acceptance_criteria", "verification_result"}:
+            # Text from a model cannot introduce extra vision tokens.
+            rendered[field_name] = json.dumps(
+                inputs[field_name], ensure_ascii=False, separators=(",", ":")
+            ).replace("<image>", r"\u003cimage>")
             continue
         rendered[field_name], paths = _render_image_input(inputs[field_name], run_dir=run_dir)
         image_paths.extend(paths)
@@ -863,15 +853,39 @@ def _build_planner_messages(
             f"planner prompt has {placeholder_count} image placeholders but "
             f"{len(image_paths)} paths"
         )
+    return user_prompt, image_paths
+
+
+def _build_verification_messages(
+    task_config: Mapping[str, Any], inputs: Mapping[str, Any], run_dir: Path, action_name: str,
+) -> tuple[list[dict[str, str]], list[str]]:
+    evidence = {**inputs, "object_roles": task_config.get("object_roles", [])}
+    user, paths = _render_prompt_inputs(verification_template(evidence, action_name), evidence, run_dir)
+    return [
+        {"role": "system", "content": VERIFICATION_PROMPT},
+        {"role": "user", "content": user},
+    ], paths
+
+
+def _build_planner_messages(
+    task_config: Mapping[str, Any],
+    *,
+    run_dir: Path,
+    prompt_name: str,
+    inputs: Mapping[str, Any],
+    point_coordinate_space: str,
+    contracts: GroundingContractRegistry,
+    resolver: SubgoalResolver,
+) -> tuple[list[dict[str, str]], list[str]]:
+    prompt = task_config["vlm_prompts"][prompt_name]
+    template = prompt["user_prompt_template"]
+    system_prompt = prompt["system_prompt"]
+    first_plan = prompt_name == "first_planning"
+    user_prompt, image_paths = _render_prompt_inputs(template, inputs, run_dir)
     system_prompt = render_grounding_prompt(
         system_prompt, task_config["subgoals"], contracts.contract, point_coordinate_space
     )
     if not first_plan:
-        system_prompt += (
-            "\n\nObservation availability overrides generic camera requirements. "
-            "Pre-action, process and current views may each be missing. "
-            "Use the supplied evidence only. Never infer a missing view or transition."
-        )
         if REQUIRED_FOLLOWUP_STATE_PHRASE not in " ".join(system_prompt.casefold().split()):
             system_prompt += "\n\n" + REQUIRED_FOLLOWUP_STATE_PHRASE.capitalize()
     system_prompt += "\n\n" + render_subgoal_arguments(resolver, first_plan=first_plan)
@@ -1180,7 +1194,7 @@ def _infer_and_commit(
                 raise EpisodeTimeLimitReached(
                     "episode wall-clock limit reached during VLM request"
                 ) from error
-            if planning_phase != "init_planning" or not isinstance(error, VLMJSONResponseError):
+            if not isinstance(error, VLMJSONResponseError):
                 raise
             if attempt_callback is not None:
                 attempt_callback(
@@ -1197,7 +1211,7 @@ def _infer_and_commit(
                         "validation_error": f"{type(error).__name__}: {error}",
                     }
                 )
-            if attempt == attempts:
+            if planning_phase != "init_planning" or attempt == attempts:
                 raise
             if error.finish_reason == "length":
                 output_limit = client.init_length_retry_budget(output_limit)
@@ -1245,6 +1259,87 @@ def _infer_and_commit(
                 )
             return output, raw, latency, request_latency
     raise AssertionError("planner retry loop exited unexpectedly")
+
+
+def _infer_followup(
+    *,
+    client: AgenticVLMClient,
+    memory: TaskMemory,
+    task_config: Mapping[str, Any],
+    inputs: Mapping[str, Any],
+    run_dir: Path,
+    contracts: GroundingContractRegistry,
+    point_coordinate_space: str,
+    attempts: int,
+    episode_deadline: float,
+    native_step: int,
+    record_attempt: Any,
+    commit: Any,
+) -> dict[str, Any]:
+    """Two independent requests share the same frozen observations and episode deadline."""
+    execution = memory.current_execution()
+    if execution is None:
+        raise RuntimeError("cannot verify after STOP")
+    messages, images = _build_verification_messages(task_config, inputs, run_dir, execution["action_name"])
+    counts = _check_followup_images(images, inputs, native_step)
+
+    timings = {
+        phase: {"attempts": 0, "vlm_latency_ms": 0.0, "request_to_json_ms": 0.0}
+        for phase in ("verification", "followup_planning")
+    }
+
+    def log_attempt(phase: str, item: dict[str, Any]) -> None:
+        totals = timings[phase]
+        totals["attempts"] += 1
+        for key in ("vlm_latency_ms", "request_to_json_ms"):
+            totals[key] += item[key]
+        evidence = inputs
+        if phase == "followup_planning" and not memory.uses_keyframes:
+            evidence = {"current_observation": inputs["current_observation"]}
+        record_attempt({**item, "phase": phase, "image_inputs": evidence})
+
+    def verify(reply: dict[str, Any], _attempt: int) -> None:
+        reply.update(memory.canonicalize_verification(reply, execution))
+
+    verdict, verification_raw, _, _ = _infer_and_commit(
+        client=client, messages=messages, images=images, attempts=attempts,
+        planning_phase="verification", validate_and_commit=verify,
+        attempt_callback=lambda item: log_attempt("verification", item),
+        episode_deadline=episode_deadline,
+    )
+    messages, images = _build_planner_messages(
+        task_config, run_dir=run_dir, prompt_name="followup_planning",
+        inputs={**inputs, "verification_result": verdict},
+        point_coordinate_space=point_coordinate_space, contracts=contracts, resolver=memory.resolver,
+    )
+    decision: dict[str, Any] = {}
+
+    def plan(reply: dict[str, Any], _attempt: int) -> None:
+        if verdict.keys() & reply.keys():
+            raise ValueError("Return only the next plan. Omit description, status and failure_id.")
+        combined = memory.canonicalize_planner_output({**reply, **verdict}, first_plan=False)
+        if combined.get("keyframe_save") is not None:
+            description = reply.get("keyframe_description")
+            if not isinstance(description, str) or not description.strip():
+                raise ValueError("Saving a keyframe requires a non-empty keyframe_description")
+        commit(combined)
+        decision.update(combined)
+
+    plan_output, raw, _, _ = _infer_and_commit(
+        client=client, messages=messages, images=images, attempts=attempts,
+        planning_phase="in_task_planning", validate_and_commit=plan,
+        attempt_callback=lambda item: log_attempt("followup_planning", item),
+        episode_deadline=episode_deadline,
+    )
+    return {
+        "view_counts": counts,
+        "output": decision,
+        "verification": {"output": verdict, "raw_response": verification_raw, **timings["verification"]},
+        "planning": {"output": plan_output, **timings["followup_planning"]},
+        "raw_response": raw,
+        "vlm_latency_ms": sum(t["vlm_latency_ms"] for t in timings.values()),
+        "request_to_json_ms": sum(t["request_to_json_ms"] for t in timings.values()),
+    }
 
 
 def _decision_summary(
@@ -2037,26 +2132,11 @@ def run_episode(
                 current_observation=current_observation,
                 keyframe_policy_index=policy_index,
             )
-            messages, images = _build_planner_messages(
-                task_config,
-                run_dir=run_dir,
-                prompt_name="followup_planning",
-                inputs=follow_inputs,
-                point_coordinate_space=args.vlm_point_coordinate_space,
-                contracts=contracts,
-                resolver=memory.resolver,
-            )
-
-            counts = _check_followup_images(images, follow_inputs, native_step)
-            record.setdefault("view_counts", []).append({
-                "call": decision_index, "action_steps": native_step, **counts,
-            })
             followup_paths = _observation_path_map(
                 [*start_observations, *sliding_observations, current_observation]
             )
 
-            def commit_followup(output: dict[str, Any], _attempt: int) -> None:
-                _canonicalize_planner_subgoals(memory, output, first_plan=False)
+            def commit_followup(output: dict[str, Any]) -> None:
                 _validate_keyframe_candidate(
                     output, follow_inputs.get("keyframe_policy", {}), followup_paths,
                 )
@@ -2083,7 +2163,7 @@ def run_episode(
                     vlm_developer_calls,
                     simulator_frame=followup_call_frame,
                     planner_inputs=follow_inputs,
-                    attempt=attempt,
+                    attempt={**attempt, "decision_index": decision_index},
                 )
 
             def save_grounding_front() -> dict[str, Any]:
@@ -2098,25 +2178,21 @@ def run_episode(
                 run_dir=run_dir,
                 separate_front=save_grounding_front if separate_grasp else None,
             )
-            output, raw, latency, request_latency = _infer_and_commit(
-                client=client,
-                messages=messages,
-                images=images,
-                attempts=args.planner_attempts,
-                planning_phase="in_task_planning",
-                validate_and_commit=commit_followup,
-                attempt_callback=record_followup_attempt,
-                episode_deadline=episode_deadline,
+            followup = _infer_followup(
+                client=client, memory=memory, task_config=task_config, inputs=follow_inputs,
+                run_dir=run_dir, contracts=contracts, point_coordinate_space=args.vlm_point_coordinate_space,
+                attempts=args.planner_attempts, episode_deadline=episode_deadline, native_step=native_step,
+                record_attempt=record_followup_attempt, commit=commit_followup,
             )
+            record.setdefault("view_counts", []).append({
+                "call": decision_index, "action_steps": native_step, **followup.pop("view_counts"),
+            })
+            output = followup["output"]
             if memory.uses_keyframes:
                 memory.save_keyframe_selection(
                     keyframe_save=output.get("keyframe_save"),
                     observation_paths=followup_paths,
-                    description=(
-                        output.get("description")
-                        if output.get("keyframe_save") is not None
-                        else None
-                    ),
+                    description=followup["planning"]["output"].get("keyframe_description"),
                     policy_index=policy_index,
                     capture_context=_keyframe_capture_context(
                         output.get("keyframe_save"),
@@ -2135,11 +2211,8 @@ def run_episode(
                     "type": "followup_planning",
                     "executed": execution,
                     "action_result": _jsonable(action_result),
-                    "output": output,
-                    "raw_response": raw,
+                    **followup,
                     "decision": resolution,
-                    "vlm_latency_ms": latency,
-                    "request_to_json_ms": request_latency,
                     "mask_paths": grounding_artifacts["masks"],
                     "overlay_paths": grounding_artifacts["overlays"],
                 }
@@ -2293,7 +2366,7 @@ def main() -> None:
     f2g_health = F2GClient(base_url=args.f2g_url).health()
     example_mode = args.task_config_example_mode if args.use_task_config_examples else "disabled"
     requested_config = {
-        "agentic_version": "v1.1",
+        "agentic_version": "v1.2",
         "acceptance_knowledge_sha256": knowledge_sha256(),
         "tasks": tasks,
         "episode_ids": episode_ids,

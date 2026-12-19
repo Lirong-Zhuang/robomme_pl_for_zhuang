@@ -31,10 +31,10 @@ Each subgoal adds only task-specific acceptance checks. Use success_conditions
 for individual necessary facts and failure_cases for objects with id and condition.
 Prefix task-specific failure IDs with `task_`. Both arrays may be
 empty. The harness supplies action checks, known failures and visual guidance.
-The follow-up returns failure_id from the current checks or other for a clear
+The verifier returns failure_id from the current checks or other for a clear
 unlisted failure. Use JSON null for completed and in_progress.
 
-Every example uses the same two-prompt runtime interface:
+Each example defines two planning prompts. The harness supplies a separate verification prompt.
 
 - `first_planning` is called once before any subgoal has executed. It performs no
   verification. It builds the concrete sequence currently inferable from the
@@ -43,11 +43,12 @@ Every example uses the same two-prompt runtime interface:
   Every sequence entry uses the same three fields. For a grasp in a video-derived
   list, its arguments include a `grasp_reference` with the target's coordinates
   and visible color in the execution-start overall image.
-- `followup_planning` is called after a subgoal execution attempt. In one response
-  it verifies the current subgoal as `completed`, `in_progress`, or `failed`, gives
-  concise observable evidence, and selects the next key, text, arguments, and
-  current-image `grounding` object. The runtime appends shared verdict, recovery
-  and grounding instructions once. Keep task-specific evidence and sequencing
+- The fixed verifier evaluates the executed action from its acceptance checks
+  and observation window. It returns only description, status and failure_id.
+- `followup_planning` consumes this validated `{verification_result}` and
+  selects the next key, text, arguments and current-image grounding. For
+  keyframe tasks it also selects keyframe_save and returns keyframe_description
+  describing the saved frame, or null if none. Keep task-specific sequencing
   rules in the system prompt and labeled inputs in the user template. Only
   `completed` counts toward the goal. On `in_progress`, preserve the current
   key, text, arguments, identity and repetition while updating the live point.

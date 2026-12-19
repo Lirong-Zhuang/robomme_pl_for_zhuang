@@ -109,11 +109,6 @@ def render_subgoal_arguments(resolver: SubgoalResolver, *, first_plan: bool) -> 
     return "\n".join(lines)
 
 
-def normalize_followup_field_order(template: str) -> str:
-    """Keep the field list in saved v1.1 prompts consistent with the live example."""
-    return re.sub(r"\bstatus,\s*failure_id,\s*description\b", "description, status, failure_id", template)
-
-
 def render_followup_output(
     subgoals: list[dict[str, Any]],
     contract_for: Callable[[str], Mapping[str, Any]],
@@ -121,27 +116,19 @@ def render_followup_output(
     uses_keyframes: bool,
 ) -> str:
     lines = [
-        "Verify the current subgoal, choose the next action, then ground it.",
-        "Compare baseline, process and final views in order. Check each success condition and "
-        "failure case independently. Use visual_guidance only as hints. Later occlusion preserves "
-        "a proven event, but a required final state must still hold. Missing evidence alone proves "
-        "neither success nor failure.",
-        "Write description first. Briefly state the visible outcome and decisive evidence.",
-        'Then set top-level status to "completed", "in_progress", or "failed" based on that evidence.',
-        "completed: all success conditions supported and no unresolved failure. Only then count "
-        "the step and advance per task policy.",
-        "failed: clear unresolved failure or violated necessary condition. Retry or restore missing "
-        "preconditions with a listed action. If empty-handed, recover the grasp before placing.",
-        "in_progress: neither verdict is supported, including unresolved conflicting views. "
-        "Keep the same key, text, arguments, target identity and repetition. Never repeat an uncertain release.",
-        'For failed, set failure_id to the matching current failure_cases id or "other" if unlisted. '
-        "Otherwise use JSON null.",
+        "Use the supplied verification_result as final. Do not reassess or return the verdict.",
+        "The history excludes this attempt. Count it once if completed and advance per task policy.",
+        "If failed, retry or restore missing preconditions with a listed action. "
+        "If empty-handed, recover the grasp before placing.",
+        "If in_progress, keep the same key, text, arguments, target identity and repetition. "
+        "Never repeat an uncertain release.",
         "Only when finished or unrecoverable, set next_subgoal_key and next_subgoal to STOP with arguments={}.",
         "If a point is required, locate only the selected target at its current position.",
         'Use "ok", "ambiguous", and "not_required" only in grounding.status for the next action.',
     ]
     if uses_keyframes:
-        lines.append("Evaluate keyframe saving independently of status.")
+        lines.append("Evaluate keyframe saving independently of status. If saving, include "
+                     "keyframe_description following description_instruction. Otherwise use null.")
     for subgoal in subgoals:
         if contract_for(subgoal["action_name"])["mode"] == "vlm_points":
             continue
@@ -150,9 +137,6 @@ def render_followup_output(
         if "{" in template or (checks and any("{" in text for text in acceptance_templates(checks))):
             continue
         example = {
-            "description": "<visible evidence for the executed action>",
-            "status": "completed",
-            "failure_id": None,
             "next_subgoal_key": subgoal["subgoal_key"],
             "next_subgoal": template,
             "arguments": {},
@@ -160,8 +144,9 @@ def render_followup_output(
         }
         if uses_keyframes:
             example["keyframe_save"] = None
+            example["keyframe_description"] = None
         lines.extend((
-            "Example only. Choose the actual status and next action from the observations.",
+            "Example only. Choose the next action from the verdict, task history and current scene.",
             json.dumps(example, ensure_ascii=False, separators=(",", ":")),
         ))
         break

@@ -12,7 +12,7 @@ from typing import Any
 from oracle_plus.runtime_metrics import latency_summary
 
 
-PLANNING_PHASES = ("init_planning", "in_task_planning", "auxiliary")
+PLANNING_PHASES = ("init_planning", "verification", "in_task_planning", "auxiliary")
 
 
 class VLMJSONResponseError(ValueError):

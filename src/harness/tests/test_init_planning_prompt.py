@@ -61,7 +61,8 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         followup = restored["vlm_prompts"]["followup_planning"]["user_prompt_template"]
         self.assertIn("next_subgoal_key, next_subgoal, arguments, and grounding", first)
         self.assertIn("{current_subgoal_sequence}", followup)
-        self.assertIn("description, status, failure_id, next_subgoal_key", followup)
+        self.assertIn("{verification_result}", followup)
+        self.assertNotIn("{acceptance_criteria}", followup)
         for template in (first, followup):
             self.assertIn("plus keyframe_save", template)
             self.assertIn("{keyframe_policy}", template)
@@ -73,13 +74,11 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         contracts = {action["name"]: action["perception"] for action in catalog["actions"]}
         rendered = render_followup_output(config["subgoals"], contracts.__getitem__, uses_keyframes=False)
 
-        self.assertIn('top-level status to "completed", "in_progress", or "failed"', rendered)
+        self.assertIn("Use the supplied verification_result as final", rendered)
         self.assertIn('Use "ok", "ambiguous", and "not_required" only in grounding.status', rendered)
         example = json.loads(rendered.splitlines()[-1])
-        self.assertEqual(list(example)[:3], ["description", "status", "failure_id"])
+        self.assertEqual(set(example), {"next_subgoal_key", "next_subgoal", "arguments", "grounding"})
         self.assertEqual(example["next_subgoal_key"], "put_into_bin")
-        self.assertEqual(example["status"], "completed")
-        self.assertIsNone(example["failure_id"])
         self.assertEqual(example["grounding"], {"status": "not_required", "image_ref": None, "targets": {}})
 
     def test_followup_example_keeps_keyframe_field(self) -> None:
@@ -312,9 +311,9 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         self.assertNotIn("highlight", criteria)
         self.assertNotIn("disk", criteria)
         followup = config["vlm_prompts"]["followup_planning"]
-        for prompt in followup.values():
-            self.assertIn("wrist process frames", prompt)
-            self.assertIn("withdrawal", prompt)
+        self.assertIn("{recent_observations}", followup["user_prompt_template"])
+        self.assertIn("keyframe_description", followup["system_prompt"])
+        self.assertIn("withdrawal", " ".join(resolved.acceptance["visual_guidance"]))
 
     def test_direct_prompt_version_is_distinct(self) -> None:
         self.assertTrue(DIRECT_INIT_PROMPT_VERSION.endswith("_direct_json_v1"))

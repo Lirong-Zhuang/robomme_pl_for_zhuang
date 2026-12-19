@@ -167,19 +167,14 @@ def test_pre_action_cameras_only_change_baseline_and_flags(evaluator, tmp_path):
             verification_parameters=params, subgoal_start_observations=start,
             recent_observations=recent, current_observation=current,
         )
-        messages, images = ev._build_planner_messages(
-            config, run_dir=tmp_path, prompt_name="followup_planning", inputs=inputs,
-            point_coordinate_space="normalized_1000", contracts=contracts, resolver=memory.resolver,
-        )
+        messages, images = ev._build_verification_messages(config, inputs, tmp_path, "solve_button")
         assert len(images) == 6 + overall + wrist
         ev._check_followup_images(images, inputs, 64)
         user = messages[1]["content"]
-        # Empty baseline and empty task history both serialize to [].
-        for field, label in (("subgoal_start_observations", "Pre-action baseline observations\n"),
-                             ("verification_parameters", "- Verification parameters: ")):
-            rendered, _ = ev._render_image_input(inputs[field], run_dir=tmp_path)
-            assert label + rendered in user
-            user = user.replace(label + rendered, label + "{" + field + "}", 1)
+        label = "Pre-action baseline observations\n"
+        rendered, _ = ev._render_image_input(start, run_dir=tmp_path)
+        assert label + rendered in user
+        user = user.replace(label + rendered, label + "{subgoal_start_observations}", 1)
         comparable = (messages[0], user, images[overall + wrist:],
                       {k: v for k, v in params.items() if not k.startswith("init_")})
         if reference is None:
@@ -241,11 +236,7 @@ def test_camera_pixels_in_http_request(evaluator, tmp_path, monkeypatch, counts,
         verification_parameters=params, subgoal_start_observations=start,
         recent_observations=recent, current_observation=final,
     )
-    messages, images = ev._build_planner_messages(
-        config, run_dir=tmp_path, prompt_name="followup_planning", inputs=inputs,
-        point_coordinate_space="pixel", contracts=ev.GroundingContractRegistry.from_catalog(ev.ACTION_CATALOG_PATH),
-        resolver=memory.resolver,
-    )
+    messages, images = ev._build_verification_messages(config, inputs, tmp_path, "solve_button")
     actual = ev._check_followup_images(images, inputs, steps)
     assert [r["action_step"] for r in recent] == [int(pair[0][0, 0, 0]) for _, pair in list(samples)[:-1]]
     assert "action_step" not in final
@@ -266,7 +257,7 @@ def test_camera_pixels_in_http_request(evaluator, tmp_path, monkeypatch, counts,
         response.read.return_value = b'{"data":[{"id":"test"}]}'
         client = AgenticVLMClient("localhost", 8000, model_name="test", model_path="test", max_tokens=1024)
         response.read.return_value = b'{"choices":[{"message":{"content":"{}"}}]}'
-        client.infer_json(messages=messages, images=images, planning_phase="in_task_planning")
+        client.infer_json(messages=messages, images=images, planning_phase="verification")
         payload = json.loads(send.call_args.args[0].data)
     system = payload["messages"][0]["content"]
     assert "Write description first." in system
@@ -300,46 +291,46 @@ def test_followup_renders_each_source_once(evaluator, tmp_path, path):
         "subgoal_start_observations": [frame("start")], "recent_observations": [frame("recent")],
         "current_observation": frame("final"),
     }
-    expected = ["start", "recent", "final"]
+    expected = ["final"]
     if memory.uses_video_subgoal_list:
         inputs["video_subgoal_list"] = [{"arguments": {"identity": "locked identity"}}]
     if memory.uses_keyframes:
         inputs["keyframe_policy"] = {"save_when": "sample cue"}
         inputs["saved_keyframe"] = frame("saved")
-        expected.insert(0, "saved")
+        expected = ["saved", "start", "recent", "final"]
+    verify, evidence = ev._build_verification_messages(config, inputs, tmp_path, "solve_pickup")
+    assert [Path(p).stem for p in evidence] == (["saved"] if memory.uses_keyframes else []) + [
+        "start", "recent", "final",
+    ]
+    text = verify[1]["content"]
+    assert text.count("sample condition") == 1
+    assert "completed step" not in text and "sequence entry" not in text
+    assert "next_subgoal" not in verify[0]["content"] and "sample cue" not in text
+    inputs["verification_result"] = {"description": "Object lifted.", "status": "completed", "failure_id": None}
     messages, paths = ev._build_planner_messages(
         config, run_dir=tmp_path, prompt_name="followup_planning", inputs=inputs,
         point_coordinate_space="pixel", contracts=ev.GroundingContractRegistry.from_catalog(ev.ACTION_CATALOG_PATH),
         resolver=memory.resolver,
     )
     system, user = (message["content"] for message in messages)
-    assert system.count("Verify the current subgoal, choose the next action, then ground it.") == 1
-    assert system.count("Keep the same key, text, arguments, target identity and repetition.") == 1
-    assert "failure_id" in system and ("keyframe_save" in system) == memory.uses_keyframes
-    assert "description, status, failure_id, next_subgoal_key" in system
-    assert user.count("sample condition") == 1
+    assert "Use the supplied verification_result as final" in system
+    assert "keep the same key, text, arguments, target identity and repetition." in system
+    assert ("keyframe_save" in system) == memory.uses_keyframes
+    assert "description, status, failure_id, next_subgoal_key" not in system
+    assert "sample condition" not in user and user.count("Object lifted.") == 1
+    assert user.count("completed step") == user.count("sequence entry") == 1
     assert user.count("locked identity") == int(memory.uses_video_subgoal_list)
     assert user.count("sample cue") == int(memory.uses_keyframes)
     assert [Path(p).stem for p in paths] == expected
 
 
-def test_legacy_followup_field_order_is_updated_only_in_prompt_templates(evaluator, tmp_path):
-    ev = evaluator
-    config = _base_config(ev)
+def test_combined_followup_contract_rejected(evaluator):
+    config = _base_config(evaluator)
     prompt = config["vlm_prompts"]["followup_planning"]
-    old = "status, failure_id, description"
-    new = "description, status, failure_id"
-    prompt["system_prompt"] = prompt["system_prompt"].replace(new, old)
-    prompt["user_prompt_template"] = "{task_goal}\nReturn " + old
-    memory = ev.TaskMemory(tmp_path, config, {s["action_name"] for s in config["subgoals"]})
-    messages, _ = ev._build_planner_messages(
-        config, run_dir=tmp_path, prompt_name="followup_planning", inputs={"task_goal": old},
-        point_coordinate_space="pixel", contracts=ev.GroundingContractRegistry.from_catalog(ev.ACTION_CATALOG_PATH),
-        resolver=memory.resolver,
-    )
-    assert old not in messages[0]["content"] and new in messages[0]["content"]
-    assert messages[1]["content"] == old + "\nReturn " + new
-    assert old in prompt["system_prompt"]
+    prompt["system_prompt"] += " Return description, status, failure_id, next_subgoal_key."
+    catalog = json.loads(evaluator.ACTION_CATALOG_PATH.read_text())
+    with pytest.raises(ValueError, match="only planning fields"):
+        evaluator.validate_task_config(config, catalog, task_name="BinFill")
 
 
 @pytest.mark.parametrize("changed", ["none", "key", "arguments", "text", "both"])
@@ -463,7 +454,7 @@ def test_resume_requires_same_acceptance_library(evaluator, tmp_path, monkeypatc
     path = tmp_path / "test" / "same"
     for filename in ("run_config.json", "summary.json"):
         record = json.loads((path / filename).read_text())
-        assert record["agentic_version"] == "v1.1"
+        assert record["agentic_version"] == "v1.2"
         assert record["acceptance_knowledge_sha256"] == evaluator.knowledge_sha256()
     monkeypatch.setattr(evaluator, "knowledge_sha256", lambda: "changed")
     with pytest.raises(RuntimeError, match="resume configuration differs"):
@@ -508,3 +499,113 @@ def test_developer_log_uses_current_subgoal_from_request(evaluator, tmp_path):
     assert recovery["completed_subgoals"] == inputs["task_state"]
     assert recovery["prediction"]["current_subgoal"] == put
     assert recovery["prediction"]["next_subgoal"] == pickup
+
+
+@pytest.fixture
+def split_followup(evaluator, tmp_path, request):
+    """Run real phase validation and TaskMemory against a scripted VLM client."""
+    ev = evaluator
+    config = json.loads((EXAMPLES / getattr(request, "param", "task_goal_only.json")).read_text())
+    memory = ev.TaskMemory(tmp_path / "memory", config, {s["action_name"] for s in config["subgoals"]})
+    contracts = ev.GroundingContractRegistry.from_catalog(ev.ACTION_CATALOG_PATH)
+    current = (dict(subgoal_key="press_button", subgoal="press the button", arguments={})
+               if memory.uses_keyframes else
+               dict(subgoal_key="put_into_bin", subgoal="put it into the bin", arguments={}))
+    no_point = {"status": "not_required", "image_ref": None, "targets": {}}
+    memory.commit_first_plan(task_goal="Complete the task.", planner_output={
+        "subgoal_sequence": [current], "next_subgoal_key": current["subgoal_key"],
+        "next_subgoal": current["subgoal"], "arguments": {}, "grounding": no_point,
+        **({"keyframe_save": None} if memory.uses_keyframes else {}),
+    })
+    params = ev.followup_verification_parameters(config["verification"])
+    pair = (np.zeros((4, 4, 3), np.uint8), np.ones((4, 4, 3), np.uint8))
+    start, recent, final = ev._save_followup_observations(tmp_path, params, pair, ev.deque([(16, pair)], maxlen=params["k"]), pair, 17)
+    inputs = memory.build_followup_inputs(
+        verification_parameters=params, subgoal_start_observations=start, recent_observations=recent,
+        current_observation=final,
+    )
+    client = mock.Mock(max_tokens=1024)
+    attempts = []
+
+    def run(*replies):
+        client.infer_json.side_effect = [(reply, json.dumps(reply), 20, 25) for reply in replies]
+        return ev._infer_followup(
+            client=client, memory=memory, task_config=config, inputs=inputs, run_dir=tmp_path,
+            contracts=contracts, point_coordinate_space="pixel", attempts=2, native_step=17,
+            episode_deadline=time.monotonic() + 30, record_attempt=attempts.append,
+            commit=memory.commit_followup,
+        )
+
+    plan = {"next_subgoal_key": "press_button", "next_subgoal": "press the button",
+            "arguments": {}, "grounding": no_point}
+    return run, memory, attempts, plan
+
+
+def test_split_verifier_then_planner(split_followup):
+    run, memory, attempts, plan = split_followup
+    verdict = dict(description="Entry visible in sliding frame, fingers open.", status="completed", failure_id=None)
+    result = run(verdict, plan)
+    assert [a["phase"] for a in attempts] == ["verification", "followup_planning"]
+    verify, planner = attempts
+    assert len(verify["images"]) == 5 and planner["images"] == verify["images"][-2:]
+    assert list(planner["image_inputs"]) == ["current_observation"]
+    assert "empty_transfer" in verify["messages"][1]["content"]
+    assert "empty_transfer" not in planner["messages"][1]["content"]
+    assert verdict["description"] in planner["messages"][1]["content"]
+    assert result["output"] == {**verdict, **plan}
+    assert result["verification"]["output"] == verdict and result["planning"]["output"] == plan
+    assert result["vlm_latency_ms"] == 40 and result["request_to_json_ms"] == 50
+    assert memory.current_execution()["subgoal_key"] == "press_button"
+    assert len(memory.load_state()["progress"]["completed_subgoal_ids"]) == 1
+
+
+def test_split_recheck_then_recover_and_plan_retry(split_followup):
+    run, memory, attempts, _ = split_followup
+    uncertain = dict(description="Occluded.", status="in_progress", failure_id=None)
+    failed = dict(description="Empty throughout.", status="failed", failure_id="empty_transfer")
+    recover = dict(next_subgoal_key="pickup_cube", next_subgoal="pick up the first red cube",
+                   arguments={"ordinal": "first", "color": "red"},
+                   grounding={"status": "ok", "image_ref": "current_front",
+                              "targets": {"object": {"point_xy": [120, 115], "color_hint": "red"}}})
+    result = run(uncertain, failed, dict(recover, status="completed"), recover)
+    assert [a["phase"] for a in attempts] == ["verification"] * 2 + ["followup_planning"] * 2
+    assert attempts[0]["images"] == attempts[1]["images"]
+    assert "Non-repeatable release" in attempts[0]["validation_error"]
+    assert "Omit description" in attempts[2]["validation_error"]
+    assert result["verification"]["attempts"] == result["planning"]["attempts"] == 2
+    assert result["vlm_latency_ms"] == 80
+    assert result["output"]["failure_id"] == "empty_transfer"
+    assert memory.current_execution()["subgoal_key"] == "pickup_cube"
+    state = memory.load_state()
+    assert state["last_verification"]["status"] == "failed"
+    assert not state["progress"]["completed_subgoal_ids"]
+
+
+@pytest.mark.parametrize("stage", ["verification", "planning"])
+def test_split_failed_stage_never_commits_partial_state(split_followup, stage):
+    run, memory, attempts, plan = split_followup
+    before = memory.load_state()
+    verdict = dict(description="Released.", status="completed", failure_id=None)
+    bad = dict(verdict, **plan)
+    with pytest.raises(ValueError):
+        run(*([verdict] if stage == "planning" else []), bad, bad)
+    assert memory.load_state() == before
+    assert len(attempts) == (3 if stage == "planning" else 2)
+    if stage == "verification":
+        assert all(a["phase"] == "verification" for a in attempts)
+
+
+@pytest.mark.parametrize("split_followup", ["task_goal_plus_keyframes_single_reference.json"], indirect=True)
+def test_in_progress_keeps_capture_evidence_separate_from_verdict(split_followup):
+    run, memory, attempts, plan = split_followup
+    verdict = dict(description="Withdrawal not visible.", status="in_progress", failure_id=None)
+    plan["keyframe_save"] = "recent_0_front"
+    captured = "The white disk marks a red cube at the left."
+    result = run(verdict, plan, dict(plan, keyframe_description=captured))
+    assert "keyframe_description" in attempts[1]["validation_error"]
+    assert attempts[0]["images"] == attempts[2]["images"]
+    assert len(attempts) == 3 and result["verification"]["attempts"] == 1
+    assert memory.current_execution()["attempt"] == 2
+    assert memory.load_state()["last_verification"]["description"] == verdict["description"]
+    assert result["planning"]["output"]["keyframe_description"] == captured
+    assert result["output"]["keyframe_save"] == "recent_0_front"
