@@ -32,6 +32,7 @@ from .acceptance import compose_acceptance
 from .acceptance import render_acceptance
 from .acceptance import validate_failure_id
 from .grounding import normalize_vlm_grounding
+from .planning_guidance import execution_context
 
 
 _FOLLOWUP_STATUSES = {"completed", "in_progress", "failed"}
@@ -949,6 +950,7 @@ class TaskMemory:
             "task_state": self._completed_subgoal_history(state),
             "current_subgoal_key": execution["subgoal_key"],
             "current_subgoal": execution["subgoal"],
+            "execution_context": execution_context(state, self.task_config),
             "acceptance_criteria": dict(execution["acceptance"]),
             "verification_parameters": _json_copy(verification_parameters),
             "subgoal_start_observations": _json_copy(subgoal_start_observations),

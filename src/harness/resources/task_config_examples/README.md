@@ -34,7 +34,8 @@ empty. The harness supplies action checks, known failures and visual guidance.
 The verifier returns failure_id from the current checks or other for a clear
 unlisted failure. Use JSON null for completed and in_progress.
 
-Each example defines two planning prompts. The harness supplies a separate verification prompt.
+Init generates three prompts in `vlm_prompts`. Its `verification` prompt is
+separate from the top-level `verification` sampling parameters.
 
 - `first_planning` is called once before any subgoal has executed. It performs no
   verification. It builds the concrete sequence currently inferable from the
@@ -43,9 +44,14 @@ Each example defines two planning prompts. The harness supplies a separate verif
   Every sequence entry uses the same three fields. For a grasp in a video-derived
   list, its arguments include a `grasp_reference` with the target's coordinates
   and visible color in the execution-start overall image.
-- The fixed verifier evaluates the executed action from its acceptance checks
-  and observation window. It returns only description, status and failure_id.
-- `followup_planning` consumes this validated `{verification_result}` and
+- `verification` describes task-specific visual evidence and identity cues.
+  The harness appends shared verdict rules. The verifier receives the goal,
+  executed subgoal, execution context, previous completions, acceptance checks,
+  visual window and any saved references. It returns only description, status
+  and failure_id. Keep future plans and planning instructions out of this prompt.
+- `followup_planning` consumes the validated `{verification_result}` together
+  with `{plan_progress}`, `{planning_mode}` and an advisory `{expected_successor}`.
+  Progress already includes this verdict. The planner uses live evidence and
   selects the next key, text, arguments and current-image grounding. For
   keyframe tasks it also selects keyframe_save and returns keyframe_description
   describing the saved frame, or null if none. Keep task-specific sequencing

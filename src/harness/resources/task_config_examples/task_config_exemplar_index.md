@@ -25,6 +25,6 @@ Use a single keyframe when one observation suffices. A cover lowering to hide an
 
 ## Apply the pattern to the current task
 
-Reuse the field structure and evidence flow. Re-derive the concrete subgoals, actions, argument templates, acceptance criteria, order, stop condition, and both runtime prompts from the current task materials and trusted action catalog. An example action belongs in the new config only if its effect matches the current task. For example, releasing through a bin opening, placing on a disk, transporting an object while holding it, and releasing it at the current position describe different effects.
+Reuse the field structure and evidence flow. Re-derive the concrete subgoals, actions, argument templates, acceptance criteria, order, stop condition, and all three runtime prompts from the current task materials and trusted action catalog. An example action belongs in the new config only if its effect matches the current task. For example, releasing through a bin opening, placing on a disk, transporting an object while holding it, and releasing it at the current position describe different effects.
 
-Before finalizing, check both runtime prompts and any output examples for leftover task names, objects, destinations, actions, counts, and stop rules from the reference. Return a new task configuration. Reading an example is a way to resolve a structural question; it does not select that example as the configuration.
+Before finalizing, check all three runtime prompts and any output examples for leftover task names, objects, destinations, actions, counts, and stop rules from the reference. Return a new task configuration. Reading an example is a way to resolve a structural question; it does not select that example as the configuration.

@@ -27,11 +27,12 @@ The current workflow has three stages:
 
 See the [v1.2 development plan](docs/agentic_v1.2_plan.md) for the comparison
 protocol, logging layout and proposed work on conditional planning, recovery,
-smaller verifiers and asynchronous execution. Only the two-request split is
-active in v1.2.0. Verification and planning use the same model instance.
+smaller verifiers and asynchronous execution. In v1.2.1, Init generates a
+dedicated verification prompt alongside the two planning prompts. Verification
+and planning still use the same model instance.
 
-The default run is `runs/evaluation/agentic_v1.2/test_v1.2.0`. Generate fresh
-`task_config.v2` files for the split follow-up contract. The figure above
+The default run is `runs/evaluation/agentic_v1.2/test_v1.2.1`. Generate fresh
+`task_config.v2` files with the v48 Init prompt. The figure above
 predates the three-state verification rules.
 
 ### Acceptance inherited from v1.1
@@ -53,21 +54,19 @@ predates the three-state verification rules.
   for the verdict and evidence. The run configuration pins the knowledge
   library digest so a changed library requires a new run.
 
-### Proposed sequence check for complete plans (2026-12-18)
+### Follow-up progress and recovery in v1.2.1
 
 In `test_v1.28`, PickXtimes episodes 7 and 11 both had correct five-cycle
 initial plans. After the second placement, the follow-up planner selected the
 fifth pickup. TaskMemory appended the new step and both runs pressed the button
 after only three placements.
 
-For a complete plan, show the current step index, total steps, and expected
-successor on completion in the follow-up prompt. Before committing a
-`completed` transition, check the next key and arguments against that successor.
-Request a correction on mismatch. Allow changes through explicit replanning
-with a reason. Keep the same step on `incomplete`, allow retry or recovery
-on `failed`, and let partial plans expand as new evidence arrives. Test the
-two failing episodes alongside successful five-cycle runs and recovery cases.
-This proposal is pending implementation.
+The harness now projects the current verdict into progress before planning.
+The planner receives the stored cursor, verified counts when available, a
+planning mode and an advisory successor. A live target change is allowed.
+Explicit conflicts such as early stopping or another release with an empty
+hand trigger a planning correction using the same verification result.
+Only an accepted pair updates TaskMemory.
 
 ## Benchmark submodule synchronization
 

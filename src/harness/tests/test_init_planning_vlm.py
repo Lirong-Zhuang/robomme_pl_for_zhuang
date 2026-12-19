@@ -116,6 +116,9 @@ _FOLLOWUP_PLANNING_PLACEHOLDERS = {
     "{current_subgoal_key}",
     "{current_subgoal}",
     "{verification_result}",
+    "{plan_progress}",
+    "{planning_mode}",
+    "{expected_successor}",
     "{current_observation}",
     "{current_subgoal_sequence}",
 }
@@ -344,9 +347,9 @@ def _validate_task_config(
             )
 
     prompts = config["vlm_prompts"]
-    if set(prompts) != {"first_planning", "followup_planning"}:
+    if set(prompts) != {"first_planning", "verification", "followup_planning"}:
         raise ValueError(
-            "vlm_prompts must contain exactly first_planning and followup_planning"
+            "vlm_prompts must contain exactly first_planning, verification and followup_planning"
         )
     selected_action_names = {subgoal["action_name"] for subgoal in subgoals}
     for prompt_name in ("first_planning", "followup_planning"):

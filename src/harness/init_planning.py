@@ -15,6 +15,7 @@ from .prompts import get_task_description
 from .prompts import VerificationDefaults
 from .prompts.init_prompt import DIRECT_INIT_PROMPT_VERSION
 from .prompts.init_prompt import ON_DEMAND_INIT_PROMPT_VERSION
+from .prompts.verification import verification_sections
 from .task_memory import SubgoalResolver
 
 
@@ -85,6 +86,7 @@ REQUIRED_TOP_LEVEL_FIELDS = {
     "keyframes",
 }
 ALLOWED_INFORMATION_SOURCES = {"task_goal", "video_subgoal_list", "keyframes"}
+PROMPT_PHASES = ("first_planning", "verification", "followup_planning")
 FIRST_PLACEHOLDERS = {"{task_goal}", "{current_observations}"}
 FOLLOWUP_PLACEHOLDERS = {
     "{task_goal}",
@@ -92,6 +94,9 @@ FOLLOWUP_PLACEHOLDERS = {
     "{current_subgoal_key}",
     "{current_subgoal}",
     "{verification_result}",
+    "{plan_progress}",
+    "{planning_mode}",
+    "{expected_successor}",
     "{current_observation}",
     "{current_subgoal_sequence}",
 }
@@ -141,13 +146,13 @@ def keyframe_evidence_constraint(task_name: str) -> str:
         constraint.append(
             f"Documented reference cue: {json.dumps(description.keyframe_reference_evidence)}. "
             "If saving the initial reference, use this cue in save_when, description_instruction, "
-            "and both runtime prompts. Save the earliest supplied frame where the cue identifies "
+            "and both planning prompts. Save the earliest supplied frame where the cue identifies "
             "the target, in the same call. Use the example for structure only."
         )
     constraint.append(
         "Before returning the JSON, match planning.information_sources to keyframes and the other "
         "sources used. Include both system_prompt and user_prompt_template in each of "
-        "vlm_prompts.first_planning and vlm_prompts.followup_planning."
+        "vlm_prompts.first_planning, vlm_prompts.verification and vlm_prompts.followup_planning."
     )
     return "\n".join(constraint)
 
@@ -307,7 +312,7 @@ def run_init_planning(
                 "content": "read_example results (structural data only):\n"
                 + json.dumps(results, ensure_ascii=False, separators=(",", ":")).replace("<image>", r"\u003cimage>")
                 + "\n\nApply the evidence pattern to the current task. Rebuild its actions, subgoals, "
-                "acceptance criteria, order, stop condition, and both runtime system prompts from "
+                "acceptance criteria, order, stop condition, and all three runtime system prompts from "
                 "the current task materials. Check each destination and whether the action should "
                 "hold or release the object. Do not copy the example config or its task-specific prompts.",
             },
@@ -326,7 +331,7 @@ def prepare_generated_task_config(
         uses_video = isinstance(sources, list) and "video_subgoal_list" in sources
         uses_keyframes = bool(config.get("keyframes"))
         normalized = dict(prompts)
-        for phase in ("first_planning", "followup_planning"):
+        for phase in PROMPT_PHASES:
             prompt = normalized.get(phase)
             if not isinstance(prompt, Mapping) or "system_prompt" not in prompt:
                 continue
@@ -351,6 +356,8 @@ def _template_fields(template: Any) -> set[str] | None:
                 continue
             if spec or conversion or not re.fullmatch(r"[a-z_]+", name):
                 return None
+            if f"{{{name}}}" in fields:
+                return None
             fields.add(f"{{{name}}}")
     except ValueError:
         return None
@@ -358,6 +365,8 @@ def _template_fields(template: Any) -> set[str] | None:
 
 
 def _runtime_user_sections(phase: str, *, uses_video: bool, uses_keyframes: bool) -> list[str]:
+    if phase == "verification":
+        return verification_sections(uses_keyframes=uses_keyframes)
     sections = ["Task goal\n{task_goal}"]
     if uses_video and phase == "followup_planning":
         sections.append("Locked video-derived planning reference\n{video_subgoal_list}")
@@ -381,6 +390,9 @@ def _runtime_user_sections(phase: str, *, uses_video: bool, uses_keyframes: bool
             "Executed subgoal\nKey: {current_subgoal_key}\nText: {current_subgoal}",
             "Final verification_result for this attempt\n{verification_result}",
             "Current subgoal sequence or known prefix\n{current_subgoal_sequence}",
+            "Progress including this verdict\n{plan_progress}",
+            "Planning mode\n{planning_mode}",
+            "Suggested next subgoal, subject to current evidence\n{expected_successor}",
         ))
         if uses_keyframes:
             sections.extend((
@@ -475,13 +487,10 @@ def validate_task_config(
     if not isinstance(views, list) or sorted(views, key=str) not in (["overall"], ["overall", "wrist"]):
         raise ValueError("verification.views must contain overall and optionally wrist")
     prompts = config.get("vlm_prompts")
-    if not isinstance(prompts, Mapping) or set(prompts) != {
-        "first_planning",
-        "followup_planning",
-    }:
-        raise ValueError("vlm_prompts must define first_planning and followup_planning")
+    if not isinstance(prompts, Mapping) or set(prompts) != set(PROMPT_PHASES):
+        raise ValueError("vlm_prompts must define first_planning, verification and followup_planning")
     prompt_fields = {"system_prompt", "user_prompt_template"}
-    for name in ("first_planning", "followup_planning"):
+    for name in PROMPT_PHASES:
         prompt = prompts[name]
         if not isinstance(prompt, Mapping):
             raise ValueError(f"{name} must be an object with fields {sorted(prompt_fields)}")
@@ -507,6 +516,10 @@ def validate_task_config(
         system_prompt = prompt["system_prompt"]
         if not isinstance(system_prompt, str) or not system_prompt.strip():
             raise ValueError(f"{name} system_prompt must be non-empty text")
+        if name == "verification":
+            if re.search(r"\b(next_subgoal(?:_key)?|keyframe_save|plan_progress|planning_mode)\b", text):
+                raise ValueError("verification must only evaluate the executed subgoal")
+            continue
         if name == "followup_planning":
             if re.search(r"\b(?:description,\s*status,\s*failure_id|status,\s*failure_id,\s*description)"
                          r",\s*next_subgoal_key\b", text):
@@ -578,6 +591,10 @@ def validate_task_config(
         }
     if "video_subgoal_list" in sources:
         followup_expected.add("{video_subgoal_list}")
+    expected_verification = _template_fields("\n".join(verification_sections(uses_keyframes=uses_keyframes)))
+    actual_verification = _template_fields(prompts["verification"]["user_prompt_template"])
+    if actual_verification != expected_verification:
+        raise ValueError(f"verification placeholders mismatch: {sorted(actual_verification or ())}")
     actual_first = _template_fields(prompts["first_planning"]["user_prompt_template"])
     actual_followup = _template_fields(prompts["followup_planning"]["user_prompt_template"])
     if actual_first != first_expected:

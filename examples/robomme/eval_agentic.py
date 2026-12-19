@@ -60,7 +60,8 @@ from harness.init_planning import REQUIRED_FOLLOWUP_STATE_PHRASE
 from harness.init_planning import init_prompt_version
 from harness.init_planning import run_init_planning
 from harness.init_planning import validate_task_config
-from harness.prompts.verification import VERIFICATION_PROMPT, verification_template
+from harness.planning_guidance import planning_guidance, validate_plan_choice
+from harness.prompts.verification import VERIFICATION_PROMPT
 from harness.task_memory import SubgoalResolver
 from harness.task_memory import TaskMemory
 from harness.task_memory import followup_verification_parameters
@@ -464,6 +465,7 @@ def _append_vlm_developer_call(
             **{name: attempt[name] for name in ("decision_index", "vlm_latency_ms", "request_to_json_ms")
                if name in attempt},
             **first_call_config,
+            **attempt.get("guidance", {}),
             "frames": {
                 "current_simulator_frame": simulator_frame,
                 "observation_ids": _observation_ids(attempt.get("image_inputs", planner_inputs)),
@@ -834,7 +836,8 @@ def _render_prompt_inputs(
             continue
         if field_name not in inputs:
             raise ValueError(f"planner input is missing {field_name!r}")
-        if field_name in {"acceptance_criteria", "verification_result"}:
+        if field_name in {"acceptance_criteria", "verification_result", "execution_context",
+                          "plan_progress", "expected_successor"}:
             # Text from a model cannot introduce extra vision tokens.
             rendered[field_name] = json.dumps(
                 inputs[field_name], ensure_ascii=False, separators=(",", ":")
@@ -857,12 +860,12 @@ def _render_prompt_inputs(
 
 
 def _build_verification_messages(
-    task_config: Mapping[str, Any], inputs: Mapping[str, Any], run_dir: Path, action_name: str,
+    task_config: Mapping[str, Any], inputs: Mapping[str, Any], run_dir: Path,
 ) -> tuple[list[dict[str, str]], list[str]]:
-    evidence = {**inputs, "object_roles": task_config.get("object_roles", [])}
-    user, paths = _render_prompt_inputs(verification_template(evidence, action_name), evidence, run_dir)
+    prompt = task_config["vlm_prompts"]["verification"]
+    user, paths = _render_prompt_inputs(prompt["user_prompt_template"], inputs, run_dir)
     return [
-        {"role": "system", "content": VERIFICATION_PROMPT},
+        {"role": "system", "content": prompt["system_prompt"] + "\n\n" + VERIFICATION_PROMPT},
         {"role": "user", "content": user},
     ], paths
 
@@ -907,8 +910,11 @@ def _build_planner_messages(
                 + video_config["description_instruction"]
             )
     else:
+        # A fixed example of a release or button press can contradict recovery or an unfinished quota.
+        suggested_key = (inputs.get("expected_successor") or {}).get("subgoal_key")
         system_prompt += "\n\n" + render_followup_output(
-            task_config["subgoals"], contracts.contract, uses_keyframes=bool(task_config.get("keyframes")),
+            [step for step in task_config["subgoals"] if step["subgoal_key"] == suggested_key],
+            contracts.contract, uses_keyframes=bool(task_config.get("keyframes")),
         )
     return (
         [
@@ -1144,10 +1150,10 @@ def _infer_and_commit(
         if compact_init:
             request_messages[0]["content"] += (
                 "\n\nCompact Init response contract for this retry, once the example protocol permits "
-                "submitting a task config: In vlm_prompts, return only system_prompt for first_planning "
-                "and followup_planning. "
-                "Omit both user_prompt_template fields; the harness supplies those templates. "
-                "Keep each system_prompt short: list the configured subgoal keys and exact actions, "
+                "submitting a task config: In vlm_prompts, return only system_prompt for first_planning, "
+                "verification and followup_planning. The harness supplies all three user templates. "
+                "Give verification only concise task-specific visual checks and identity cues. "
+                "In each planning prompt list the configured subgoal keys and exact actions, "
                 "then state only the current task's sequence, identity, memory, and recovery rules. "
                 "Omit per-subgoal JSON examples and boilerplate grounding rules in these prompts; "
                 "the harness supplies the runtime format. Keep the remaining task_config.v2 fields."
@@ -1273,6 +1279,7 @@ def _infer_followup(
     attempts: int,
     episode_deadline: float,
     native_step: int,
+    task_name: str,
     record_attempt: Any,
     commit: Any,
 ) -> dict[str, Any]:
@@ -1280,13 +1287,15 @@ def _infer_followup(
     execution = memory.current_execution()
     if execution is None:
         raise RuntimeError("cannot verify after STOP")
-    messages, images = _build_verification_messages(task_config, inputs, run_dir, execution["action_name"])
+    messages, images = _build_verification_messages(task_config, inputs, run_dir)
     counts = _check_followup_images(images, inputs, native_step)
 
     timings = {
         phase: {"attempts": 0, "vlm_latency_ms": 0.0, "request_to_json_ms": 0.0}
         for phase in ("verification", "followup_planning")
     }
+
+    guidance: dict[str, Any] = {}
 
     def log_attempt(phase: str, item: dict[str, Any]) -> None:
         totals = timings[phase]
@@ -1296,7 +1305,8 @@ def _infer_followup(
         evidence = inputs
         if phase == "followup_planning" and not memory.uses_keyframes:
             evidence = {"current_observation": inputs["current_observation"]}
-        record_attempt({**item, "phase": phase, "image_inputs": evidence})
+        record_attempt({**item, "phase": phase, "image_inputs": evidence,
+                        "guidance": guidance if phase == "followup_planning" else {}})
 
     def verify(reply: dict[str, Any], _attempt: int) -> None:
         reply.update(memory.canonicalize_verification(reply, execution))
@@ -1307,9 +1317,10 @@ def _infer_followup(
         attempt_callback=lambda item: log_attempt("verification", item),
         episode_deadline=episode_deadline,
     )
+    guidance = planning_guidance(task_name, memory.load_state(), task_config, verdict)
     messages, images = _build_planner_messages(
         task_config, run_dir=run_dir, prompt_name="followup_planning",
-        inputs={**inputs, "verification_result": verdict},
+        inputs={**inputs, "verification_result": verdict, **guidance},
         point_coordinate_space=point_coordinate_space, contracts=contracts, resolver=memory.resolver,
     )
     decision: dict[str, Any] = {}
@@ -1318,6 +1329,12 @@ def _infer_followup(
         if verdict.keys() & reply.keys():
             raise ValueError("Return only the next plan. Omit description, status and failure_id.")
         combined = memory.canonicalize_planner_output({**reply, **verdict}, first_plan=False)
+        key = combined["next_subgoal_key"]
+        next_action = "STOP" if key == "STOP" else memory.resolver.resolve(
+            subgoal_key=key, subgoal=combined["next_subgoal"], arguments=combined["arguments"],
+        ).action_name
+        validate_plan_choice(task_name, guidance, verdict, execution["action_name"], next_action,
+                             {"subgoal": combined["next_subgoal"], "arguments": combined["arguments"]})
         if combined.get("keyframe_save") is not None:
             description = reply.get("keyframe_description")
             if not isinstance(description, str) or not description.strip():
@@ -1333,6 +1350,7 @@ def _infer_followup(
     )
     return {
         "view_counts": counts,
+        **guidance,
         "output": decision,
         "verification": {"output": verdict, "raw_response": verification_raw, **timings["verification"]},
         "planning": {"output": plan_output, **timings["followup_planning"]},
@@ -2182,7 +2200,7 @@ def run_episode(
                 client=client, memory=memory, task_config=task_config, inputs=follow_inputs,
                 run_dir=run_dir, contracts=contracts, point_coordinate_space=args.vlm_point_coordinate_space,
                 attempts=args.planner_attempts, episode_deadline=episode_deadline, native_step=native_step,
-                record_attempt=record_followup_attempt, commit=commit_followup,
+                task_name=task, record_attempt=record_followup_attempt, commit=commit_followup,
             )
             record.setdefault("view_counts", []).append({
                 "call": decision_index, "action_steps": native_step, **followup.pop("view_counts"),

@@ -167,7 +167,7 @@ def test_pre_action_cameras_only_change_baseline_and_flags(evaluator, tmp_path):
             verification_parameters=params, subgoal_start_observations=start,
             recent_observations=recent, current_observation=current,
         )
-        messages, images = ev._build_verification_messages(config, inputs, tmp_path, "solve_button")
+        messages, images = ev._build_verification_messages(config, inputs, tmp_path)
         assert len(images) == 6 + overall + wrist
         ev._check_followup_images(images, inputs, 64)
         user = messages[1]["content"]
@@ -236,7 +236,7 @@ def test_camera_pixels_in_http_request(evaluator, tmp_path, monkeypatch, counts,
         verification_parameters=params, subgoal_start_observations=start,
         recent_observations=recent, current_observation=final,
     )
-    messages, images = ev._build_verification_messages(config, inputs, tmp_path, "solve_button")
+    messages, images = ev._build_verification_messages(config, inputs, tmp_path)
     actual = ev._check_followup_images(images, inputs, steps)
     assert [r["action_step"] for r in recent] == [int(pair[0][0, 0, 0]) for _, pair in list(samples)[:-1]]
     assert "action_step" not in final
@@ -285,6 +285,8 @@ def test_followup_renders_each_source_once(evaluator, tmp_path, path):
 
     inputs = {
         "task_goal": "sample goal", "task_state": ["completed step"],
+        "execution_context": {"current_arguments": {"color": "blue"}},
+        "planning_mode": "ADVANCE", "plan_progress": {"current_step": 1}, "expected_successor": None,
         "current_subgoal_key": "sample_key", "current_subgoal": "current step",
         "acceptance_criteria": {"success_conditions": ["sample condition"], "failure_cases": []},
         "verification_parameters": config["verification"], "current_subgoal_sequence": ["sequence entry"],
@@ -298,13 +300,15 @@ def test_followup_renders_each_source_once(evaluator, tmp_path, path):
         inputs["keyframe_policy"] = {"save_when": "sample cue"}
         inputs["saved_keyframe"] = frame("saved")
         expected = ["saved", "start", "recent", "final"]
-    verify, evidence = ev._build_verification_messages(config, inputs, tmp_path, "solve_pickup")
+    verify, evidence = ev._build_verification_messages(config, inputs, tmp_path)
     assert [Path(p).stem for p in evidence] == (["saved"] if memory.uses_keyframes else []) + [
         "start", "recent", "final",
     ]
     text = verify[1]["content"]
     assert text.count("sample condition") == 1
-    assert "completed step" not in text and "sequence entry" not in text
+    assert "completed step" in text and "sequence entry" not in text
+    assert "sample goal" in text and "blue" in text
+    assert config["vlm_prompts"]["verification"]["system_prompt"] in verify[0]["content"]
     assert "next_subgoal" not in verify[0]["content"] and "sample cue" not in text
     inputs["verification_result"] = {"description": "Object lifted.", "status": "completed", "failure_id": None}
     messages, paths = ev._build_planner_messages(
@@ -531,7 +535,7 @@ def split_followup(evaluator, tmp_path, request):
         client.infer_json.side_effect = [(reply, json.dumps(reply), 20, 25) for reply in replies]
         return ev._infer_followup(
             client=client, memory=memory, task_config=config, inputs=inputs, run_dir=tmp_path,
-            contracts=contracts, point_coordinate_space="pixel", attempts=2, native_step=17,
+            contracts=contracts, point_coordinate_space="pixel", attempts=2, native_step=17, task_name="PickHighlight" if memory.uses_keyframes else "BinFill",
             episode_deadline=time.monotonic() + 30, record_attempt=attempts.append,
             commit=memory.commit_followup,
         )
@@ -557,6 +561,27 @@ def test_split_verifier_then_planner(split_followup):
     assert result["vlm_latency_ms"] == 40 and result["request_to_json_ms"] == 50
     assert memory.current_execution()["subgoal_key"] == "press_button"
     assert len(memory.load_state()["progress"]["completed_subgoal_ids"]) == 1
+
+
+def test_recovery_rejects_another_empty_release_before_commit(split_followup):
+    run, memory, attempts, plan = split_followup
+    failed = dict(description="Empty throughout.", status="failed", failure_id="empty_transfer")
+    release = dict(plan, next_subgoal_key="put_into_bin", next_subgoal="put it into the bin")
+    pickup = dict(next_subgoal_key="pickup_cube", next_subgoal="pick up the first green cube",
+                  arguments={"ordinal": "first", "color": "green"},
+                  grounding={"status": "ok", "image_ref": "current_front",
+                             "targets": {"object": {"point_xy": [120, 115], "color_hint": "green"}}})
+    result = run(failed, release, pickup)
+    assert [a["phase"] for a in attempts] == ["verification", "followup_planning", "followup_planning"]
+    assert "Restore the grasp" in attempts[1]["validation_error"]
+    assert "RECOVER" not in attempts[0]["messages"][1]["content"]
+    assert "RECOVER" in attempts[1]["messages"][1]["content"]
+    assert "Example only. Choose the next action" not in attempts[1]["messages"][0]["content"]
+    assert result["planning_mode"] == "RECOVER" and result["expected_successor"] is None
+    assert attempts[1]["guidance"] == attempts[2]["guidance"]
+    assert attempts[1]["guidance"]["plan_progress"] == result["plan_progress"]
+    assert memory.current_execution()["arguments"]["color"] == "green"
+    assert not memory.load_state()["progress"]["completed_subgoal_ids"]
 
 
 def test_split_recheck_then_recover_and_plan_retry(split_followup):

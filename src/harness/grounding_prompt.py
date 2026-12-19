@@ -117,9 +117,14 @@ def render_followup_output(
 ) -> str:
     lines = [
         "Use the supplied verification_result as final. Do not reassess or return the verdict.",
-        "The history excludes this attempt. Count it once if completed and advance per task policy.",
-        "If failed, retry or restore missing preconditions with a listed action. "
-        "If empty-handed, recover the grasp before placing.",
+        "History excludes this attempt. plan_progress already includes the verdict. Never count it twice. "
+        "current_step is one-based in the stored plan, which may be incomplete. Use verified cycles for quotas.",
+        "ADVANCE: prefer expected_successor. CONTINUE: retain the active step. RETRY: try the same goal "
+        "with corrected grounding. RECOVER: restore the lost prerequisite before resuming the unfinished cycle. "
+        "REPLAN: select a feasible next action from the live scene and outstanding goal.",
+        "The suggestion is advisory. Adapt the next subgoal, target and grounding to current evidence. "
+        "Never skip required cycles, repeat a completed release or stop early. "
+        "Use next_swing_side when set. An empty hand needs a new grasp before transfer.",
         "If in_progress, keep the same key, text, arguments, target identity and repetition. "
         "Never repeat an uncertain release.",
         "Only when finished or unrecoverable, set next_subgoal_key and next_subgoal to STOP with arguments={}.",

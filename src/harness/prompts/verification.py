@@ -1,13 +1,10 @@
-"""Fixed visual verification contract, independent of the generated planner prompts."""
-
-from collections.abc import Mapping
-from typing import Any
+"""Shared evidence and output rules appended to the task-specific verifier."""
 
 
 VERIFICATION_PROMPT = """Evaluate only the executed subgoal. Do not select or ground an action.
 Observation availability overrides generic camera requirements. Pre-action, process and current views may each be missing. Use only supplied evidence. Never infer a missing view or transition.
 Compare baseline, process and final views in order. Check each success condition and failure case independently. Use visual_guidance only as hints. Later occlusion preserves a proven event, but a required final state must still hold. Missing evidence alone proves neither success nor failure.
-Use saved references only for identity and prior completions only for explicit history checks. Neither proves the outcome of this action.
+Use context to resolve identity and explicit history checks. A previous grasp verdict is not proof of a transfer. For transient events, examine each process view before interpreting the final state.
 Write description first. Briefly state the visible outcome and decisive evidence.
 Then set top-level status to "completed", "in_progress", or "failed" based on that evidence.
 completed: all success conditions supported and no unresolved failure.
@@ -18,19 +15,19 @@ Return only these three JSON fields in order. Replace the example values with yo
 {"description":"<visible evidence>","status":"<completed|in_progress|failed>","failure_id":null}"""
 
 
-def verification_template(inputs: Mapping[str, Any], action_name: str) -> str:
-    sections = ["Executed subgoal\n{current_subgoal_key}: {current_subgoal}"]
-    # Stop buttons can require an explicit count of prior placements or cycles.
-    if action_name == "solve_button":
-        sections.extend(("Task goal\n{task_goal}", "Prior completions\n{task_state}"))
-    if inputs.get("object_roles"):
-        sections.append("Object identities\n{object_roles}")
-    if inputs.get("saved_keyframe") or inputs.get("retained_keyframes"):
+def verification_sections(*, uses_keyframes: bool) -> list[str]:
+    sections = [
+        "Task goal\n{task_goal}",
+        "Executed subgoal\n{current_subgoal_key}: {current_subgoal}",
+        "Identity and previous execution context (reference only)\n{execution_context}",
+        "Previously completed subgoal texts before this attempt\n{task_state}",
+        "Acceptance criteria\n{acceptance_criteria}",
+    ]
+    if uses_keyframes:
         sections.append("Saved identity references\n{saved_keyframe}")
     sections.extend((
-        "Acceptance criteria\n{acceptance_criteria}",
         "Pre-action baseline observations\n{subgoal_start_observations}",
         "Chronological sliding process observations before the final frame\n{recent_observations}",
         "Final post-action observation\n{current_observation}",
     ))
-    return "\n\n".join(sections)
+    return sections
