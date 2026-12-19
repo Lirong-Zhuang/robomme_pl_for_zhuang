@@ -84,6 +84,19 @@ def test_failed_id_must_belong_to_current_action():
             validate_failure_id(status, value, checks)
 
 
+def test_pickup_requires_lift_and_final_hold_in_one_condition():
+    checks = compose_acceptance("solve_pickup", NO_EXTRAS)
+    (success,) = checks["success_conditions"]
+    assert "lifted clear of its support" in success and "remains held at the end" in success
+    failures = {case["id"]: case["condition"] for case in checks["failure_cases"]}
+    assert {"empty_grasp", "slip", "wrong_object"} <= failures.keys()
+    assert "visibly empty" in failures["empty_grasp"]
+    assert "target stays on its support" in failures["empty_grasp"]
+    guidance = " ".join(checks["visual_guidance"])
+    assert "rises with the fingers" in guidance and "report completed" in guidance
+    assert "cropped" in guidance and "same-color" in guidance
+
+
 def test_binfill_pickup_retry_and_placement(tmp_path: Path):
     config = json.loads((EXAMPLES / "task_goal_only.json").read_text())
     memory = TaskMemory(tmp_path, config, ACTIONS)
@@ -121,7 +134,18 @@ def test_binfill_pickup_retry_and_placement(tmp_path: Path):
                                         description="The blue cube rises with the fingers."))
     assert state["progress"]["completed_subgoal_ids"] == ["sg-0001"]
     assert state["last_verification"]["failure_id"] is None
-    assert "empty_grasp" not in str(memory.current_execution()["acceptance"])
+    # A cube visible only in an earlier process frame can already have been
+    # removed by the simulator. Entry and final release are separate checks.
+    placement = memory.build_followup_inputs(
+        verification_parameters=config["verification"],
+        subgoal_start_observations=[], recent_observations=["cube inside bin"],
+        current_observation="empty bin and open gripper",
+    )["acceptance_criteria"]
+    assert "empty_grasp" not in str(placement)
+    entry, release = placement["success_conditions"]
+    assert "sliding-window process frame or the final frame" in entry
+    assert "still counts" in entry and "disappears" in entry
+    assert "no longer holds it at the end" in release
     recovery = dict(retry, status="failed", failure_id="empty_transfer",
                     description="The gripper was empty throughout the approach.")
     state = memory.commit_followup(memory.canonicalize_planner_output(recovery, first_plan=False))

@@ -1,8 +1,8 @@
 {
   "action_name": "solve_put_into_bin",
   "success_conditions": [
-    "The carried object passes through the intended bin opening.",
-    "The gripper releases the carried object and no longer holds it."
+    "At least one sliding-window process frame or the final frame clearly shows the carried object entering or inside the intended bin. Confirmed entry still counts if the object later disappears and the bin looks empty in the final frame.",
+    "The gripper has released the carried object and no longer holds it at the end."
   ],
   "failure_cases": [
     {
@@ -19,7 +19,7 @@
     }
   ],
   "visual_guidance": [
-    "Look for the carried object moving into the destination before separation. An empty gripper at the end alone cannot prove placement.",
-    "A clear entry through the opening counts even if the bin later hides the object."
+    "Check the process frames for entry before checking the final gripper for release. The simulator may remove an object after it enters the bin.",
+    "An object merely above the opening or an empty gripper alone does not prove entry. An empty final bin alone does not prove a failed transfer."
   ]
 }

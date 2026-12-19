@@ -61,6 +61,7 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         followup = restored["vlm_prompts"]["followup_planning"]["user_prompt_template"]
         self.assertIn("next_subgoal_key, next_subgoal, arguments, and grounding", first)
         self.assertIn("{current_subgoal_sequence}", followup)
+        self.assertIn("description, status, failure_id, next_subgoal_key", followup)
         for template in (first, followup):
             self.assertIn("plus keyframe_save", template)
             self.assertIn("{keyframe_policy}", template)
@@ -75,6 +76,7 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         self.assertIn('top-level status to "completed", "in_progress", or "failed"', rendered)
         self.assertIn('Use "ok", "ambiguous", and "not_required" only in grounding.status', rendered)
         example = json.loads(rendered.splitlines()[-1])
+        self.assertEqual(list(example)[:3], ["description", "status", "failure_id"])
         self.assertEqual(example["next_subgoal_key"], "put_into_bin")
         self.assertEqual(example["status"], "completed")
         self.assertIsNone(example["failure_id"])

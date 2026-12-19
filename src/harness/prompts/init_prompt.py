@@ -21,7 +21,7 @@ from .task_description import get_task_description
 
 
 TASK_CONFIG_SCHEMA_VERSION = "task_config.v2"
-INIT_PROMPT_VERSION = "minimal_task_config_v45_compact_followup"
+INIT_PROMPT_VERSION = "minimal_task_config_v46_description_first"
 DIRECT_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_direct_json_v1"
 ON_DEMAND_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_on_demand_examples_v3"
 
@@ -481,8 +481,8 @@ Runtime-placeholder contract (an exact source-dependent API):
   Robot state is neither
   supplied nor permitted as a placeholder or requested input. The prompt must
   perform verification from the supplied visual observations and next-subgoal
-  planning in one call. When keyframes is empty, require JSON with exactly status,
-  failure_id, description, next_subgoal_key, next_subgoal, arguments, and grounding. When
+  planning in one call. When keyframes is empty, require exactly these JSON fields in order:
+  description, status, failure_id, next_subgoal_key, next_subgoal, arguments, and grounding. When
   keyframes is non-empty, require exactly those fields plus keyframe_save. On every
   keyframe-task call, inspect both the sliding-window observations and current
   observation against save_when in the supplied keyframe_policy object. Save as

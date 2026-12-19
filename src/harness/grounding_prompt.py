@@ -109,6 +109,11 @@ def render_subgoal_arguments(resolver: SubgoalResolver, *, first_plan: bool) -> 
     return "\n".join(lines)
 
 
+def normalize_followup_field_order(template: str) -> str:
+    """Keep the field list in saved v1.1 prompts consistent with the live example."""
+    return re.sub(r"\bstatus,\s*failure_id,\s*description\b", "description, status, failure_id", template)
+
+
 def render_followup_output(
     subgoals: list[dict[str, Any]],
     contract_for: Callable[[str], Mapping[str, Any]],
@@ -120,8 +125,9 @@ def render_followup_output(
         "Compare baseline, process and final views in order. Check each success condition and "
         "failure case independently. Use visual_guidance only as hints. Later occlusion preserves "
         "a proven event, but a required final state must still hold. Missing evidence alone proves "
-        "neither success nor failure. In description, give the visible outcome and decisive process evidence.",
-        'Set top-level status to "completed", "in_progress", or "failed" for the executed action.',
+        "neither success nor failure.",
+        "Write description first. Briefly state the visible outcome and decisive evidence.",
+        'Then set top-level status to "completed", "in_progress", or "failed" based on that evidence.',
         "completed: all success conditions supported and no unresolved failure. Only then count "
         "the step and advance per task policy.",
         "failed: clear unresolved failure or violated necessary condition. Retry or restore missing "
@@ -144,9 +150,9 @@ def render_followup_output(
         if "{" in template or (checks and any("{" in text for text in acceptance_templates(checks))):
             continue
         example = {
+            "description": "<visible evidence for the executed action>",
             "status": "completed",
             "failure_id": None,
-            "description": "<visible evidence for the executed action>",
             "next_subgoal_key": subgoal["subgoal_key"],
             "next_subgoal": template,
             "arguments": {},

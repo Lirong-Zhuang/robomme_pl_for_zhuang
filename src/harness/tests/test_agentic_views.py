@@ -269,6 +269,8 @@ def test_camera_pixels_in_http_request(evaluator, tmp_path, monkeypatch, counts,
         client.infer_json(messages=messages, images=images, planning_phase="in_task_planning")
         payload = json.loads(send.call_args.args[0].data)
     system = payload["messages"][0]["content"]
+    assert "Write description first." in system
+    assert list(json.loads(system.splitlines()[-1]))[:3] == ["description", "status", "failure_id"]
     assert "Pre-action camera roles" not in system
     assert "Initial wrist view:" not in system
     parts = payload["messages"][-1]["content"]
@@ -314,10 +316,30 @@ def test_followup_renders_each_source_once(evaluator, tmp_path, path):
     assert system.count("Verify the current subgoal, choose the next action, then ground it.") == 1
     assert system.count("Keep the same key, text, arguments, target identity and repetition.") == 1
     assert "failure_id" in system and ("keyframe_save" in system) == memory.uses_keyframes
+    assert "description, status, failure_id, next_subgoal_key" in system
     assert user.count("sample condition") == 1
     assert user.count("locked identity") == int(memory.uses_video_subgoal_list)
     assert user.count("sample cue") == int(memory.uses_keyframes)
     assert [Path(p).stem for p in paths] == expected
+
+
+def test_legacy_followup_field_order_is_updated_only_in_prompt_templates(evaluator, tmp_path):
+    ev = evaluator
+    config = _base_config(ev)
+    prompt = config["vlm_prompts"]["followup_planning"]
+    old = "status, failure_id, description"
+    new = "description, status, failure_id"
+    prompt["system_prompt"] = prompt["system_prompt"].replace(new, old)
+    prompt["user_prompt_template"] = "{task_goal}\nReturn " + old
+    memory = ev.TaskMemory(tmp_path, config, {s["action_name"] for s in config["subgoals"]})
+    messages, _ = ev._build_planner_messages(
+        config, run_dir=tmp_path, prompt_name="followup_planning", inputs={"task_goal": old},
+        point_coordinate_space="pixel", contracts=ev.GroundingContractRegistry.from_catalog(ev.ACTION_CATALOG_PATH),
+        resolver=memory.resolver,
+    )
+    assert old not in messages[0]["content"] and new in messages[0]["content"]
+    assert messages[1]["content"] == old + "\nReturn " + new
+    assert old in prompt["system_prompt"]
 
 
 @pytest.mark.parametrize("changed", ["none", "key", "arguments", "text", "both"])
@@ -451,7 +473,38 @@ def test_resume_requires_same_acceptance_library(evaluator, tmp_path, monkeypatc
 def test_developer_log_records_executed_failure_and_next_selection(evaluator):
     prediction = evaluator._prediction_log({
         "status": "failed", "failure_id": "empty_grasp", "next_subgoal": "pick up the blue cube"
-    })
+    }, current_subgoal="pick up the blue cube")
     assert prediction == {
+        "current_subgoal": "pick up the blue cube",
         "status": "failed", "failure_id": "empty_grasp", "next_subgoal": "pick up the blue cube"
     }
+
+
+def test_developer_log_uses_current_subgoal_from_request(evaluator, tmp_path):
+    log = tmp_path / "BinFill_ep_11.json"
+    calls = []
+    put = "put it into the bin"
+    pickup = "pick up the first green cube"
+    evaluator._append_vlm_developer_call(
+        log, calls, simulator_frame=0, planner_inputs={},
+        attempt={"output": {"next_subgoal": "pick up the first red cube"}},
+    )
+    inputs = {"task_state": ["pick up the first blue cube"], "current_subgoal": put}
+    for status, next_step, error in [
+        ("completed", put, None),
+        ("in_progress", put, "Non-repeatable release"),
+        ("failed", pickup, None),
+    ]:
+        evaluator._append_vlm_developer_call(
+            log, calls, simulator_frame=100, planner_inputs=inputs,
+            attempt={"output": {"status": status, "next_subgoal": next_step,
+                                "failure_id": "empty_transfer" if status == "failed" else None},
+                     "validation_error": error},
+        )
+    first, repeated, rejected, recovery = json.loads(log.read_text()).values()
+    assert first["prediction"]["current_subgoal"] is None
+    assert repeated["prediction"]["current_subgoal"] == repeated["prediction"]["next_subgoal"] == put
+    assert rejected["prediction"]["current_subgoal"] == put
+    assert recovery["completed_subgoals"] == inputs["task_state"]
+    assert recovery["prediction"]["current_subgoal"] == put
+    assert recovery["prediction"]["next_subgoal"] == pickup

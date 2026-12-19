@@ -1,13 +1,12 @@
 {
   "action_name": "solve_pickup",
   "success_conditions": [
-    "The gripper still physically holds the target object at the end.",
-    "The target object has lifted clear of its support."
+    "The target is lifted clear of its support and remains held at the end."
   ],
   "failure_cases": [
     {
       "id": "empty_grasp",
-      "condition": "The gripper lifts away empty while the target object stays on its support."
+      "condition": "The fingers lift away visibly empty and the target stays on its support."
     },
     {
       "id": "slip",
@@ -19,8 +18,8 @@
     }
   ],
   "visual_guidance": [
-    "Compare the same object before contact and after lift. Check motion with the fingers and separation from the table in the overall view when available.",
-    "Wrist-view overlap or closing fingers alone cannot prove grasp. Occlusion alone cannot prove loss.",
-    "Distinguish the targeted cube from same-color neighbors. Another cube remaining on the table is inconclusive. Locate the target again after a miss."
+    "If the target rises with the fingers and stays held, report completed.",
+    "A held object may look enlarged or cropped in the wrist view.",
+    "Other same-color objects on the table do not prove an empty grasp."
   ]
 }

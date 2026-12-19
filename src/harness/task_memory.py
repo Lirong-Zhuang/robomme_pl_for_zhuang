@@ -851,7 +851,7 @@ class TaskMemory:
         if set(planner_output) != expected_fields:
             suffix = ", and keyframe_save" if self.uses_keyframes else ""
             raise ValueError(
-                "follow-up output must contain exactly status, failure_id, description, "
+                "follow-up output must contain exactly description, status, failure_id, "
                 f"next_subgoal_key, next_subgoal, arguments, grounding{suffix}"
             )
         keyframe_save = self._keyframe_selection(planner_output)

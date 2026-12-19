@@ -51,6 +51,7 @@ from harness.grounding.contracts import pack_grasp_repair_grounding
 from harness.grounding.visualization import draw_grounding_overlay
 from harness.grounding_prompt import coordinate_instruction
 from harness.grounding_prompt import grasp_requirements
+from harness.grounding_prompt import normalize_followup_field_order
 from harness.grounding_prompt import render_followup_output
 from harness.grounding_prompt import render_grounding_prompt
 from harness.grounding_prompt import render_subgoal_arguments
@@ -409,10 +410,11 @@ def _observation_ids(value: Any) -> list[str]:
     return identifiers
 
 
-def _prediction_log(output: Mapping[str, Any]) -> dict[str, Any]:
-    """Retain the verdict, predicted next subgoal and necessary image points."""
+def _prediction_log(output: Mapping[str, Any], *, current_subgoal: str | None) -> dict[str, Any]:
+    """Pair the subgoal under review with the verdict and next selection."""
 
     prediction: dict[str, Any] = {
+        "current_subgoal": current_subgoal,
         "next_subgoal": output.get("next_subgoal"),
     }
     if "status" in output:
@@ -472,7 +474,9 @@ def _append_vlm_developer_call(
             "prediction": _prediction_log(
                 attempt.get("output", {})
                 if isinstance(attempt.get("output"), Mapping)
-                else {}
+                else {},
+                # The callback can run after commit, when memory already points at the next action.
+                current_subgoal=planner_inputs.get("current_subgoal"),
             ),
             "validation_error": attempt.get("validation_error"),
             **(
@@ -828,6 +832,11 @@ def _build_planner_messages(
 ) -> tuple[list[dict[str, str]], list[str]]:
     prompt = task_config["vlm_prompts"][prompt_name]
     template = prompt["user_prompt_template"]
+    system_prompt = prompt["system_prompt"]
+    first_plan = prompt_name == "first_planning"
+    if not first_plan:
+        template = normalize_followup_field_order(template)
+        system_prompt = normalize_followup_field_order(system_prompt)
     rendered: dict[str, str] = {}
     image_paths: list[str] = []
     formatter = string.Formatter()
@@ -855,9 +864,8 @@ def _build_planner_messages(
             f"{len(image_paths)} paths"
         )
     system_prompt = render_grounding_prompt(
-        prompt["system_prompt"], task_config["subgoals"], contracts.contract, point_coordinate_space
+        system_prompt, task_config["subgoals"], contracts.contract, point_coordinate_space
     )
-    first_plan = prompt_name == "first_planning"
     if not first_plan:
         system_prompt += (
             "\n\nObservation availability overrides generic camera requirements. "

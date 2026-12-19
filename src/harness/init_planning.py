@@ -389,7 +389,7 @@ def _runtime_user_sections(phase: str, *, uses_video: bool, uses_keyframes: bool
             "Current subgoal sequence or known prefix\n{current_subgoal_sequence}",
             "Use completed, in_progress, or failed for status.",
         ))
-        fields = "status, failure_id, description, next_subgoal_key, next_subgoal, arguments, and grounding"
+        fields = "description, status, failure_id, next_subgoal_key, next_subgoal, arguments, and grounding"
     if uses_keyframes:
         sections.append(
             "If the active policy can accept an eligible frame, return its exact supplied observation "
