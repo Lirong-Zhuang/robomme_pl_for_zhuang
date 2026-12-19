@@ -39,9 +39,27 @@ Harness 根据已提交的完成记录和本次验收，计算以下字段。Pla
 
 补充回放 `test_v1.1.2` 的 921 次后续决策时，7 个成功的 BinFill 回合也触发校验。ep3、6、31 触发重复放置或持物检查，ep12、14、18、39 在按键时尚缺一次已验收入箱。例如 ep12 的最后一次入箱被判为 `missed_destination`，随后按键却取得环境成功。优先复查这四次按键前的过程帧，评估新 Verifier 能否补上漏判。
 
+## v1.2.2　由 Harness 组装独立验收请求
+
+- Init v49 只生成 `first_planning` 与 `followup_planning` 两份规划提示词，提供物体身份、动作映射和每个子任务的补充约束。顶层 `verification` 继续控制观测采样。Harness 组合当前动作知识、任务语义和统一三态规则，独立调用 Verifier。旧配置的 `vlm_prompts.verification` 不再接受。
+- BinFill 只要求任意一张过程帧或当前帧明确看到被搬运方块进入或已在箱内。最终空手无需单独证明，后来空箱不能推翻入箱证据。明确看见空手接近才判 `empty_transfer`，明确看见该物体落到箱外才判 `missed_destination`。其他明确失败仍可用 `other`。目标盘放置和普通放下的判据保持原样。
+- 抓取验收明确指向被抓物体。PickXtimes 的紫色圆盘是放置目的地，抓取时只检查指定方块抬起和末帧持有。
+- 仅使用任务目标的任务在首轮和后续规划中默认只发送 Current Overall。若实验显式禁用了后续 Overall，保留原本允许的视角。示范和关键帧任务延续现有图像策略。Verifier 采样与历史输入、进度管理、恢复策略和异常处理均不变。
+
+### 留待对照的方案 A（未启用）
+
+按动作分别选择 Verifier 的图像组合。候选数量按 Init Overall、Sliding Overall、Sliding Wrist、Current Overall、Current Wrist 排列，均不添加 Init Wrist。
+
+| 动作 | Init Overall | Sliding Overall | Sliding Wrist | Current Overall | Current Wrist |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 抓取 | 1 | 0 | 1 | 1 | 1 |
+| 入箱 | 0 | 2 | 2 | 1 | 0 |
+| 放至目标盘 | 1 | 1 | 1 | 1 | 1 |
+| 持物摆动 | 0 | 2 | 0 | 1 | 1 |
+
 ### 运行与日志
 
-- 默认目录为 `runs/evaluation/agentic_v1.2/test_v1.2.1`。重新生成 Init 配置，v1.2.0 缺少独立验收提示词，不能直接复用。比较两版时核对生成的任务专用验收条件、动作映射和采样参数，避免把 Init 差异归因于拆分。
+- 默认目录为 `runs/evaluation/agentic_v1.2/test_v1.2.2`。使用 v49 重新生成 Init 配置。比较两版时核对生成的任务专用验收条件、动作映射和采样参数，避免把 Init 差异归因于拆分。
 - 按 episode 和 `decision_index` 配对查看 `vlm_logs` 中的 `verification` 与 `followup_planning`，同一编号下可能有校验重试或定位请求。CALL 序号按实际请求递增。规划请求与 episode 决策均记录上述三个引导字段。
 - 在 episode 记录的 `decisions` 中，`verification` 和 `planning` 分别记录回复和各自累计的请求耗时及次数。顶层 `output` 保留合并结果，`raw_response` 是规划原文，验收原文在 `verification.raw_response`。两阶段累计时间包含各自的校验重试，独立定位、执行动作和本地处理耗时另计。
 

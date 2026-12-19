@@ -21,7 +21,7 @@ from .task_description import get_task_description
 
 
 TASK_CONFIG_SCHEMA_VERSION = "task_config.v2"
-INIT_PROMPT_VERSION = "minimal_task_config_v48_verifier_progress"
+INIT_PROMPT_VERSION = "minimal_task_config_v49_action_verifier"
 DIRECT_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_direct_json_v1"
 ON_DEMAND_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_on_demand_examples_v3"
 
@@ -97,10 +97,6 @@ Markdown code fence.
     "first_planning": {
       "system_prompt": "complete task-specific first-call planning system prompt",
       "user_prompt_template": "first-call planner prompt with required placeholders and JSON output rules"
-    },
-    "verification": {
-      "system_prompt": "task-specific visual checks, transient events, identity cues and failure distinctions",
-      "user_prompt_template": "verifier inputs only, using the required placeholders"
     },
     "followup_planning": {
       "system_prompt": "task-specific planning system prompt consuming the verified outcome",
@@ -215,8 +211,8 @@ _ON_DEMAND_EXAMPLE_RESOURCE_INSTRUCTIONS = """On-demand example procedure:
    additional IDs only for complementary evidence. Use IDs from the index and do not request
    an ID again after receiving it.
 3. Use returned examples only for structure and evidence flow. Derive subgoal keys and
-   templates, action mappings, acceptance criteria, ordering, stop condition, and all three
-   runtime system prompts anew for the current task. Never copy a reference config or
+   templates, action mappings, acceptance criteria, ordering, stop condition, and both
+   planning system prompts anew for the current task. Never copy a reference config or
    transplant its runtime prompts, including by only changing the task name or object names.
 4. Verify each selected action's effect against the current goal and object roles. Check
    the destination and whether the gripper should keep holding or release the object.
@@ -345,13 +341,21 @@ Every subgoal entry must have one unique stable snake_case subgoal_key, map to
 exactly one action from the action-candidate resource, and define acceptance.
 Split action variants into different keys. Acceptance contains exactly two arrays:
 - success_conditions: one observable, necessary task-specific condition per string.
-  Include target identity, destination or relevant ordering when required.
+  Include object identity, destination or relevant ordering when required.
 - failure_cases: objects with a unique snake_case id prefixed task_ and one
   observable failure in condition. Reserve other for runtime use.
 Use [] for a category without extra requirements. The harness injects standard
 action effects, errors and visual guidance for the executed action, including
 physical holding, lift, empty grasp, slip and wrong object for pickups.
-Do not restate them. Do not write a separate in_progress criterion. Never require
+The top-level verification object specifies camera sampling only. Do not generate
+a verifier prompt. Supply verification semantics through object_roles and the
+executed subgoal's acceptance arrays. Never copy action physics, simulator
+behavior or camera requirements from an exemplar. Leave standard physical
+checks to the action library.
+For pickup constrain the requested object identity only. Use explicit names like
+cube or manipulated_object for the object being lifted and destination for its
+receiving disk. Avoid the bare role target.
+Do not write a separate in_progress criterion. Never require
 a future action, a keyframe save or all camera views to prove a physical outcome.
 Use template arguments for variable identities. Track any state that must persist
 only until its intended release. An action ending alone never proves success.
@@ -412,8 +416,8 @@ Runtime VLM grounding:
 - For all other actions or STOP, show grounding as {{"status":"not_required","image_ref":null,"targets":{{}}}}. Keep the semantic target, order, side, and direction in the subgoal text and arguments as applicable. The executor supplies non-grasp geometry.
 - Use the catalog's role and color policy. Keep coordinate units and perception implementation out of the generated prompts. Copy semantic_arguments tokens such as left/right as specified by the catalog.
 
-Generate three independent task-specific prompts for first_planning, verification
-and followup_planning. The two planning prompts alone select actions. Complete
+Generate exactly two task-specific prompts in vlm_prompts for first_planning
+and followup_planning. The harness builds the independent verifier. Complete
 means runnable after runtime sections and placeholders are supplied. Do not
 refer to this init prompt or omit the required output fields.
 
@@ -429,7 +433,7 @@ Runtime-placeholder contract (an exact source-dependent API):
   applicable object roles and task notes must be inlined.
 - Construct these fields in this order: first infer the current task's information
   sources and select its applicable trusted actions; next generate the top-level
-  subgoals entries; only then write all three prompts from those
+  subgoals entries; only then write both planning prompts from those
   generated entries. Each subgoal form and action mapping mentioned in either
   planning system prompt must match exactly one top-level subgoals entry, and every generated
   entry needed at runtime must be represented in the prompts. Use selected config
@@ -469,19 +473,9 @@ Runtime-placeholder contract (an exact source-dependent API):
   next_subgoal_key. For a task whose later sequence depends on an eval-time transient
   event, the first sequence may contain only the currently knowable prefix and must
   not invent unseen identities.
-- Generate a dedicated verification system prompt from this task's visual cues,
-  object roles and operational notes. Explain what process evidence establishes
-  a transient event and which final states must persist. For BinFill inspect
-  each sliding view for bin entry even when a cube disappears later. For a held
-  swing distinguish a brief target visit from release. Use prior context for
-  identity only, never as proof. Do not select actions, ground points, save
-  frames or include planner output fields. The harness appends shared rules
-  and requires only description, status and failure_id. Keep the system prompt
-  concise. Include exactly these verifier template inputs, once each:
-  {{task_goal}}, {{current_subgoal_key}}, {{current_subgoal}}, {{execution_context}},
-  {{task_state}}, {{acceptance_criteria}}, {{subgoal_start_observations}},
-  {{recent_observations}}, {{current_observation}}. Also include {{saved_keyframe}}
-  only for keyframe tasks. Label baseline, chronological process and final views.
+- For task_goal alone the planner normally receives one current overall image.
+  At follow-up use verification_result for the action outcome. Leave wrist and
+  process evidence checks to the independent verifier.
 - The followup_planning user template must contain exactly these runtime
   placeholders: {{task_goal}}, {{task_state}}, {{current_subgoal_key}},
   {{current_subgoal}}, {{verification_result}}, {{current_observation}},
@@ -553,7 +547,7 @@ Information-source transport is covered by the required conditional placeholders
   {{keyframe_policy}}, as an object whose task_config_ref identifies its source.
 Do not introduce alternate aliases such as {{video_observations}},
 {{demonstration_video}}, or {{keyframes}}. Before returning the JSON object,
-mechanically scan all three user_prompt_template strings and correct them unless their
+mechanically scan both user_prompt_template strings and correct them unless their
 placeholder sets exactly match the applicable conditional sets above.
 
 The task config may include any justified keyframe-observation policies when the

@@ -1,12 +1,12 @@
 {
   "action_name": "solve_pickup",
   "success_conditions": [
-    "The target is lifted clear of its support and remains held at the end."
+    "The requested object is lifted clear of its support and remains held in the gripper at the end."
   ],
   "failure_cases": [
     {
       "id": "empty_grasp",
-      "condition": "The fingers lift away visibly empty and the target stays on its support."
+      "condition": "The fingers lift away visibly empty and the requested object stays on its support."
     },
     {
       "id": "slip",
@@ -18,8 +18,8 @@
     }
   ],
   "visual_guidance": [
-    "If the target rises with the fingers and stays held, report completed.",
-    "A held object may look enlarged or cropped in the wrist view.",
-    "Other same-color objects on the table do not prove an empty grasp."
+    "If the requested object rises with the fingers and stays held, report completed.",
+    "Use the final wrist view for the held object and the overall view for lift when available. A held object may look enlarged or cropped in the wrist view.",
+    "Other same-color objects on the table do not prove an empty grasp. Only the requested object needs to rise. Ignore the destination when assessing lift."
   ]
 }

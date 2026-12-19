@@ -15,7 +15,6 @@ from .prompts import get_task_description
 from .prompts import VerificationDefaults
 from .prompts.init_prompt import DIRECT_INIT_PROMPT_VERSION
 from .prompts.init_prompt import ON_DEMAND_INIT_PROMPT_VERSION
-from .prompts.verification import verification_sections
 from .task_memory import SubgoalResolver
 
 
@@ -86,7 +85,7 @@ REQUIRED_TOP_LEVEL_FIELDS = {
     "keyframes",
 }
 ALLOWED_INFORMATION_SOURCES = {"task_goal", "video_subgoal_list", "keyframes"}
-PROMPT_PHASES = ("first_planning", "verification", "followup_planning")
+PROMPT_PHASES = ("first_planning", "followup_planning")
 FIRST_PLACEHOLDERS = {"{task_goal}", "{current_observations}"}
 FOLLOWUP_PLACEHOLDERS = {
     "{task_goal}",
@@ -152,7 +151,7 @@ def keyframe_evidence_constraint(task_name: str) -> str:
     constraint.append(
         "Before returning the JSON, match planning.information_sources to keyframes and the other "
         "sources used. Include both system_prompt and user_prompt_template in each of "
-        "vlm_prompts.first_planning, vlm_prompts.verification and vlm_prompts.followup_planning."
+        "vlm_prompts.first_planning and vlm_prompts.followup_planning. The harness builds the verifier."
     )
     return "\n".join(constraint)
 
@@ -222,6 +221,10 @@ def build_init_planning_messages(
         messages[1]["content"] += (
             "\n\nExecutable actions for the current simulator task: "
             + ", ".join(sorted(allowed)) + ". Use only those actions in the task config."
+        )
+    if task_name.casefold() == "binfill":
+        messages[1]["content"] += (
+            " Leave both solve_put_into_bin acceptance arrays empty. The action library owns bin entry."
         )
     evidence_constraint = keyframe_evidence_constraint(task_name)
     if on_demand:
@@ -312,7 +315,7 @@ def run_init_planning(
                 "content": "read_example results (structural data only):\n"
                 + json.dumps(results, ensure_ascii=False, separators=(",", ":")).replace("<image>", r"\u003cimage>")
                 + "\n\nApply the evidence pattern to the current task. Rebuild its actions, subgoals, "
-                "acceptance criteria, order, stop condition, and all three runtime system prompts from "
+                "acceptance criteria, order, stop condition, and both planning system prompts from "
                 "the current task materials. Check each destination and whether the action should "
                 "hold or release the object. Do not copy the example config or its task-specific prompts.",
             },
@@ -365,8 +368,6 @@ def _template_fields(template: Any) -> set[str] | None:
 
 
 def _runtime_user_sections(phase: str, *, uses_video: bool, uses_keyframes: bool) -> list[str]:
-    if phase == "verification":
-        return verification_sections(uses_keyframes=uses_keyframes)
     sections = ["Task goal\n{task_goal}"]
     if uses_video and phase == "followup_planning":
         sections.append("Locked video-derived planning reference\n{video_subgoal_list}")
@@ -450,6 +451,13 @@ def validate_task_config(
                 f"{task_name} action mappings are incompatible: {sorted(incompatible)}; "
                 f"use only {sorted(allowed)}"
             )
+    if task_name and task_name.casefold() == "binfill":
+        # BinFill has one bin. Its only extra requirements are cube identity
+        # at pickup and completed color counts at the final button.
+        for item in subgoals:
+            if item["action_name"] == "solve_put_into_bin" and any(item["acceptance"].values()):
+                raise ValueError("Leave both BinFill solve_put_into_bin acceptance arrays empty. "
+                                 "The harness supplies the complete entry and failure checks.")
     planning = config.get("planning")
     if not isinstance(planning, Mapping):
         raise ValueError("planning must be an object")
@@ -488,7 +496,8 @@ def validate_task_config(
         raise ValueError("verification.views must contain overall and optionally wrist")
     prompts = config.get("vlm_prompts")
     if not isinstance(prompts, Mapping) or set(prompts) != set(PROMPT_PHASES):
-        raise ValueError("vlm_prompts must define first_planning, verification and followup_planning")
+        raise ValueError("vlm_prompts must define only first_planning and followup_planning. "
+                         "The harness builds the verifier.")
     prompt_fields = {"system_prompt", "user_prompt_template"}
     for name in PROMPT_PHASES:
         prompt = prompts[name]
@@ -516,10 +525,6 @@ def validate_task_config(
         system_prompt = prompt["system_prompt"]
         if not isinstance(system_prompt, str) or not system_prompt.strip():
             raise ValueError(f"{name} system_prompt must be non-empty text")
-        if name == "verification":
-            if re.search(r"\b(next_subgoal(?:_key)?|keyframe_save|plan_progress|planning_mode)\b", text):
-                raise ValueError("verification must only evaluate the executed subgoal")
-            continue
         if name == "followup_planning":
             if re.search(r"\b(?:description,\s*status,\s*failure_id|status,\s*failure_id,\s*description)"
                          r",\s*next_subgoal_key\b", text):
@@ -591,10 +596,6 @@ def validate_task_config(
         }
     if "video_subgoal_list" in sources:
         followup_expected.add("{video_subgoal_list}")
-    expected_verification = _template_fields("\n".join(verification_sections(uses_keyframes=uses_keyframes)))
-    actual_verification = _template_fields(prompts["verification"]["user_prompt_template"])
-    if actual_verification != expected_verification:
-        raise ValueError(f"verification placeholders mismatch: {sorted(actual_verification or ())}")
     actual_first = _template_fields(prompts["first_planning"]["user_prompt_template"])
     actual_followup = _template_fields(prompts["followup_planning"]["user_prompt_template"])
     if actual_first != first_expected:
@@ -609,9 +610,10 @@ def validate_task_config(
     if not isinstance(object_roles, list) or any(
         not isinstance(item, Mapping)
         or set(item) != {"role", "identity"}
+        or not all(isinstance(value, str) and value.strip() for value in item.values())
         for item in object_roles
     ):
-        raise ValueError("object_roles must contain role/identity objects")
+        raise ValueError("object_roles must contain non-empty role/identity strings")
     task_notes = config.get("task_notes")
     if not isinstance(task_notes, list) or not all(
         isinstance(note, str) and note.strip() for note in task_notes

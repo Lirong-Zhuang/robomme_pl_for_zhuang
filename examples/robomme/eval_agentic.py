@@ -62,6 +62,7 @@ from harness.init_planning import run_init_planning
 from harness.init_planning import validate_task_config
 from harness.planning_guidance import planning_guidance, validate_plan_choice
 from harness.prompts.verification import VERIFICATION_PROMPT
+from harness.prompts.verification import verification_sections
 from harness.task_memory import SubgoalResolver
 from harness.task_memory import TaskMemory
 from harness.task_memory import followup_verification_parameters
@@ -698,20 +699,22 @@ def _save_observation(
     return result
 
 
-def _save_observation_window(
+def _save_initial_planner_views(
     directory: Path,
     *,
     pairs: list[tuple[np.ndarray, np.ndarray]],
-    prefix: str,
-    include_wrist: bool,
-    current_last: bool,
+    memory: TaskMemory,
+    maximum: int,
 ) -> list[dict[str, Any]]:
+    goal_only = memory.information_sources == ("task_goal",)
+    pairs = pairs[-1:] if goal_only else _sample_pairs(pairs, maximum)
+    include_wrist = not goal_only and "wrist" in memory.task_config["verification"].get("views", [])
     result = []
     for index, pair in enumerate(pairs):
         observation_id = (
             "current_front"
-            if current_last and index == len(pairs) - 1
-            else f"{prefix}_{index}_front"
+            if index == len(pairs) - 1
+            else f"initial_{index}_front"
         )
         result.append(
             _save_observation(
@@ -862,10 +865,10 @@ def _render_prompt_inputs(
 def _build_verification_messages(
     task_config: Mapping[str, Any], inputs: Mapping[str, Any], run_dir: Path,
 ) -> tuple[list[dict[str, str]], list[str]]:
-    prompt = task_config["vlm_prompts"]["verification"]
-    user, paths = _render_prompt_inputs(prompt["user_prompt_template"], inputs, run_dir)
+    template = "\n\n".join(verification_sections(uses_keyframes=bool(task_config.get("keyframes"))))
+    user, paths = _render_prompt_inputs(template, inputs, run_dir)
     return [
-        {"role": "system", "content": prompt["system_prompt"] + "\n\n" + VERIFICATION_PROMPT},
+        {"role": "system", "content": VERIFICATION_PROMPT},
         {"role": "user", "content": user},
     ], paths
 
@@ -1150,9 +1153,9 @@ def _infer_and_commit(
         if compact_init:
             request_messages[0]["content"] += (
                 "\n\nCompact Init response contract for this retry, once the example protocol permits "
-                "submitting a task config: In vlm_prompts, return only system_prompt for first_planning, "
-                "verification and followup_planning. The harness supplies all three user templates. "
-                "Give verification only concise task-specific visual checks and identity cues. "
+                "submitting a task config: In vlm_prompts, return only system_prompt for first_planning "
+                "and followup_planning. The harness supplies their user templates and the verifier. "
+                "Put identity cues in object_roles and task-specific checks in subgoal acceptance. "
                 "In each planning prompt list the configured subgoal keys and exact actions, "
                 "then state only the current task's sequence, identity, memory, and recovery rules. "
                 "Omit per-subgoal JSON examples and boilerplate grounding rules in these prompts; "
@@ -1304,7 +1307,7 @@ def _infer_followup(
             totals[key] += item[key]
         evidence = inputs
         if phase == "followup_planning" and not memory.uses_keyframes:
-            evidence = {"current_observation": inputs["current_observation"]}
+            evidence = {"current_observation": planner_inputs["current_observation"]}
         record_attempt({**item, "phase": phase, "image_inputs": evidence,
                         "guidance": guidance if phase == "followup_planning" else {}})
 
@@ -1318,9 +1321,15 @@ def _infer_followup(
         episode_deadline=episode_deadline,
     )
     guidance = planning_guidance(task_name, memory.load_state(), task_config, verdict)
+    planner_inputs = {**inputs, "verification_result": verdict, **guidance}
+    if memory.information_sources == ("task_goal",) and "overall" in inputs["current_observation"]:
+        # Leave verifier evidence intact. Keep wrist-only camera experiments usable.
+        planner_inputs["current_observation"] = {
+            k: v for k, v in inputs["current_observation"].items() if k != "wrist"
+        }
     messages, images = _build_planner_messages(
         task_config, run_dir=run_dir, prompt_name="followup_planning",
-        inputs={**inputs, "verification_result": verdict, **guidance},
+        inputs=planner_inputs,
         point_coordinate_space=point_coordinate_space, contracts=contracts, resolver=memory.resolver,
     )
     decision: dict[str, Any] = {}
@@ -1832,20 +1841,14 @@ def run_episode(
             task_config,
             set(registry),
         )
-        views = set(task_config["verification"].get("views", ["overall"]))
-        include_wrist = "wrist" in views
-
-        initial_pairs = _sample_pairs(
-            _observation_pairs(obs), args.max_initial_observations
-        )
+        initial_pairs = _observation_pairs(obs)
         call_dir = episode_dir / "call_0"
-        initial_observations = _save_observation_window(
-            call_dir,
-            pairs=initial_pairs,
-            prefix="initial",
-            include_wrist=include_wrist,
-            current_last=True,
+        initial_observations = _save_initial_planner_views(
+            call_dir, pairs=initial_pairs, memory=memory, maximum=args.max_initial_observations,
         )
+        # Keep both cameras for the verifier's baseline even with an overall-only first plan.
+        current_pair = initial_pairs[-1]
+        del initial_pairs
         policy_index = _active_keyframe_policy(memory)
         first_inputs = memory.build_first_planning_inputs(
             task_goal=task_goal,
@@ -1861,7 +1864,7 @@ def run_episode(
             contracts=contracts,
             resolver=memory.resolver,
         )
-        image_shape = initial_pairs[-1][0].shape[:2]
+        image_shape = current_pair[0].shape[:2]
         if image_shape != VLM_GROUNDING_IMAGE_SHAPE:
             raise RuntimeError(
                 "VLM grounding input must be a 256x256 current overall image, "
@@ -1969,8 +1972,6 @@ def run_episode(
         )
 
         current_obs: Mapping[str, Any] = _latest_observation(obs)
-        current_pair = initial_pairs[-1]
-        del initial_pairs
         _release_columnar_observation(obs)
         terminal_action_status: str | None = None
         terminal_action_evaluation: dict[str, Any] | None = None

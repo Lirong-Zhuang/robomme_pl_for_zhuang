@@ -1,25 +1,21 @@
 {
   "action_name": "solve_put_into_bin",
   "success_conditions": [
-    "At least one sliding-window process frame or the final frame clearly shows the carried object entering or inside the intended bin. Confirmed entry still counts if the object later disappears and the bin looks empty in the final frame.",
-    "The gripper has released the carried object and no longer holds it at the end."
+    "Any one sliding-window or final observation clearly shows the carried cube entering or inside the bin."
   ],
   "failure_cases": [
     {
       "id": "empty_transfer",
-      "condition": "The gripper is visibly empty throughout the approach and release."
+      "condition": "The gripper visibly approaches the bin empty, without carrying a cube."
     },
     {
       "id": "missed_destination",
-      "condition": "The object drops or lands outside the bin opening."
-    },
-    {
-      "id": "still_held",
-      "condition": "The object clearly remains in the gripper after the release attempt."
+      "condition": "The carried cube is visibly dropped outside the bin opening."
     }
   ],
   "visual_guidance": [
-    "Check the process frames for entry before checking the final gripper for release. The simulator may remove an object after it enters the bin.",
-    "An object merely above the opening or an empty gripper alone does not prove entry. An empty final bin alone does not prove a failed transfer."
+    "Inspect the bin opening in each sliding view. The simulator removes inserted cubes, so a later empty bin preserves confirmed entry.",
+    "A cube merely above the opening does not prove entry. An empty hand after release does not prove an empty approach.",
+    "Track the carried cube. Other cubes on the table do not prove a miss."
   ]
 }

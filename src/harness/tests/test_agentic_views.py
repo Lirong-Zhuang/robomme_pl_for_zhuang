@@ -275,6 +275,25 @@ def test_camera_pixels_in_http_request(evaluator, tmp_path, monkeypatch, counts,
 
 
 @pytest.mark.parametrize("path", sorted(EXAMPLES.glob("*.json")), ids=lambda path: path.stem)
+def test_initial_plan_keeps_only_required_views(evaluator, tmp_path, path):
+    ev = evaluator
+    config = json.loads(path.read_text())
+    config["verification"]["views"] = ["overall", "wrist"]
+    memory = ev.TaskMemory(tmp_path, config, {s["action_name"] for s in config["subgoals"]})
+    pairs = [(np.full((4, 4, 3), i, np.uint8), np.full((4, 4, 3), i + 100, np.uint8))
+             for i in range(3)]
+    initial = ev._save_initial_planner_views(tmp_path, pairs=pairs, memory=memory, maximum=2)
+    inputs = memory.build_first_planning_inputs(task_goal="Sample goal", current_observations=initial)
+    _, images = ev._build_planner_messages(
+        config, run_dir=tmp_path, prompt_name="first_planning", inputs=inputs,
+        point_coordinate_space="pixel", contracts=ev.GroundingContractRegistry.from_catalog(ev.ACTION_CATALOG_PATH),
+        resolver=memory.resolver,
+    )
+    expected = [2] if memory.information_sources == ("task_goal",) else [0, 100, 2, 102]
+    assert [int(iio.imread(image)[0, 0, 0]) for image in images] == expected
+
+
+@pytest.mark.parametrize("path", sorted(EXAMPLES.glob("*.json")), ids=lambda path: path.stem)
 def test_followup_renders_each_source_once(evaluator, tmp_path, path):
     ev = evaluator
     config = json.loads(path.read_text())
@@ -308,7 +327,7 @@ def test_followup_renders_each_source_once(evaluator, tmp_path, path):
     assert text.count("sample condition") == 1
     assert "completed step" in text and "sequence entry" not in text
     assert "sample goal" in text and "blue" in text
-    assert config["vlm_prompts"]["verification"]["system_prompt"] in verify[0]["content"]
+    assert verify[0]["content"] == ev.VERIFICATION_PROMPT
     assert "next_subgoal" not in verify[0]["content"] and "sample cue" not in text
     inputs["verification_result"] = {"description": "Object lifted.", "status": "completed", "failure_id": None}
     messages, paths = ev._build_planner_messages(
@@ -505,6 +524,33 @@ def test_developer_log_uses_current_subgoal_from_request(evaluator, tmp_path):
     assert recovery["prediction"]["next_subgoal"] == pickup
 
 
+def test_pickup_verifier_uses_cube_identity_and_keeps_destination_separate(evaluator, tmp_path):
+    ev = evaluator
+    config = _base_config(ev)
+    config["object_roles"] = [
+        {"role": "manipulated_object", "identity": "the requested cube"},
+        {"role": "destination", "identity": "the purple circular disk"},
+    ]
+    memory = ev.TaskMemory(tmp_path, config, {s["action_name"] for s in config["subgoals"]})
+    args = {"color": "blue", "ordinal": "first"}
+    pickup = dict(subgoal_key="pickup_cube", subgoal="pick up the first blue cube", arguments=args)
+    memory.commit_first_plan(task_goal="Pick up the blue cube and place it on the disk.", planner_output={
+        "subgoal_sequence": [pickup], "next_subgoal_key": pickup["subgoal_key"],
+        "next_subgoal": pickup["subgoal"], "arguments": args,
+        "grounding": {"status": "ok", "image_ref": "current_front",
+                      "targets": {"object": {"point_xy": [120, 115], "color_hint": "blue"}}},
+    })
+    inputs = memory.build_followup_inputs(
+        verification_parameters=config["verification"], subgoal_start_observations=[],
+        recent_observations=[], current_observation={},
+    )
+    messages, _ = ev._build_verification_messages(config, inputs, tmp_path)
+    prompt = "\n".join(m["content"] for m in messages)
+    assert "The held cube is blue." in prompt and "purple circular disk" in prompt
+    assert "The requested object is lifted" in prompt and "The target is lifted" not in prompt
+    assert "empty_transfer" not in prompt and "inserted cubes" not in prompt
+
+
 @pytest.fixture
 def split_followup(evaluator, tmp_path, request):
     """Run real phase validation and TaskMemory against a scripted VLM client."""
@@ -551,7 +597,10 @@ def test_split_verifier_then_planner(split_followup):
     result = run(verdict, plan)
     assert [a["phase"] for a in attempts] == ["verification", "followup_planning"]
     verify, planner = attempts
-    assert len(verify["images"]) == 5 and planner["images"] == verify["images"][-2:]
+    assert len(verify["images"]) == 5 and planner["images"] == verify["images"][-2:-1]
+    assert Path(planner["images"][0]).name == "current_front_overall.png"
+    assert "wrist" in verify["image_inputs"]["current_observation"]
+    assert "wrist" not in planner["image_inputs"]["current_observation"]
     assert list(planner["image_inputs"]) == ["current_observation"]
     assert "empty_transfer" in verify["messages"][1]["content"]
     assert "empty_transfer" not in planner["messages"][1]["content"]

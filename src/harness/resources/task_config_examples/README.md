@@ -34,8 +34,14 @@ empty. The harness supplies action checks, known failures and visual guidance.
 The verifier returns failure_id from the current checks or other for a clear
 unlisted failure. Use JSON null for completed and in_progress.
 
-Init generates three prompts in `vlm_prompts`. Its `verification` prompt is
-separate from the top-level `verification` sampling parameters.
+Init generates only `first_planning` and `followup_planning` in `vlm_prompts`.
+Top-level `verification` configures camera sampling. The harness independently
+renders the verifier using the executed action's trusted rules, `object_roles`
+and the current subgoal's task-specific checks. Separate the manipulated object
+from its destination. For BinFill leave both `solve_put_into_bin` acceptance
+arrays empty. Its entry and disappearance rules apply only to that action.
+For tasks using only `task_goal`, the planner normally sees the current overall
+image. Demonstration and keyframe tasks retain their visual references.
 
 - `first_planning` is called once before any subgoal has executed. It performs no
   verification. It builds the concrete sequence currently inferable from the
@@ -44,11 +50,6 @@ separate from the top-level `verification` sampling parameters.
   Every sequence entry uses the same three fields. For a grasp in a video-derived
   list, its arguments include a `grasp_reference` with the target's coordinates
   and visible color in the execution-start overall image.
-- `verification` describes task-specific visual evidence and identity cues.
-  The harness appends shared verdict rules. The verifier receives the goal,
-  executed subgoal, execution context, previous completions, acceptance checks,
-  visual window and any saved references. It returns only description, status
-  and failure_id. Keep future plans and planning instructions out of this prompt.
 - `followup_planning` consumes the validated `{verification_result}` together
   with `{plan_progress}`, `{planning_mode}` and an advisory `{expected_successor}`.
   Progress already includes this verdict. The planner uses live evidence and

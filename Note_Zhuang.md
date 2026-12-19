@@ -27,12 +27,13 @@ The current workflow has three stages:
 
 See the [v1.2 development plan](docs/agentic_v1.2_plan.md) for the comparison
 protocol, logging layout and proposed work on conditional planning, recovery,
-smaller verifiers and asynchronous execution. In v1.2.1, Init generates a
-dedicated verification prompt alongside the two planning prompts. Verification
-and planning still use the same model instance.
+smaller verifiers and asynchronous execution. In v1.2.2, Init generates two planning
+prompts, object identities and subgoal-specific constraints. The harness builds
+the independent verifier from the executed action's knowledge and those task
+semantics. Verification and planning still use the same model instance.
 
-The default run is `runs/evaluation/agentic_v1.2/test_v1.2.1`. Generate fresh
-`task_config.v2` files with the v48 Init prompt. The figure above
+The default run is `runs/evaluation/agentic_v1.2/test_v1.2.2`. Generate fresh
+`task_config.v2` files with the v49 Init prompt. The figure above
 predates the three-state verification rules.
 
 ### Acceptance inherited from v1.1

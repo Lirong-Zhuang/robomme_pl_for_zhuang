@@ -126,15 +126,16 @@ PICK_XTIMES_DESCRIPTION = TaskDescription(
     object_roles=(
         (
             "Object-role identities: the manipulated object is the requested red, "
-            "blue, or green cube; the placement target is the purple circular disk; "
-            "and the button terminates the task after the requested repetitions."
+            "blue, or green cube. The destination is the purple circular disk. "
+            "The button terminates the task after the requested repetitions."
         ),
     ),
     operational_notes=(
         (
             "A pick-and-place is successful when the robot lifts the cube above the "
             "predefined height threshold while maintaining a valid grasp, then "
-            "lowers it onto the target surface below the specified placement height."
+            "lowers it onto the disk below the specified placement height. "
+            "The same cube is reused for each cycle."
         ),
     ),
 )
@@ -168,6 +169,7 @@ SWING_XTIMES_DESCRIPTION = TaskDescription(
     ),
     operational_notes=(
         (
+            "Keep holding the cube throughout each swing. "
             "The target currently beneath the cube may turn red while the other "
             "target remains gray; when the cube moves above the other target, that "
             "target may turn red and the previous target may return to gray."
@@ -520,7 +522,7 @@ MOVE_CUBE_DESCRIPTION = TaskDescription(
     ),
     object_roles=(
         (
-            "Object-role identities: the target is the purple circular "
+            "Object-role identities: the destination is the purple circular "
             "disk, the cube is the small compact block, and the peg or tool is the "
             "long thin object with a black head half and a white tail half. When the "
             "peg is used, the demonstrated black or white grasp half must be selected."

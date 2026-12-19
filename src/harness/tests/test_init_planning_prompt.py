@@ -66,24 +66,23 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         self.assertIn("{verification_result}", followup)
         for key in ("plan_progress", "expected_successor", "planning_mode"):
             self.assertIn("{" + key + "}", followup)
-        verify = restored["vlm_prompts"]["verification"]["user_prompt_template"]
-        for key in ("execution_context", "acceptance_criteria", "saved_keyframe", "task_goal", "task_state"):
-            self.assertIn("{" + key + "}", verify)
-        self.assertNotIn("next_subgoal", verify)
+        self.assertEqual(set(restored["vlm_prompts"]), {"first_planning", "followup_planning"})
         self.assertNotIn("{acceptance_criteria}", followup)
         for template in (first, followup):
             self.assertIn("plus keyframe_save", template)
             self.assertIn("{keyframe_policy}", template)
 
-    def test_init_requires_independent_verification_instructions(self) -> None:
+    def test_init_cannot_replace_verifier_or_reintroduce_release_checks(self) -> None:
         resources = Path(__file__).resolve().parents[1] / "resources"
         catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())
         config = json.loads((resources / "task_config_examples" / "task_goal_only.json").read_text())
-        verify = config["vlm_prompts"].pop("verification")
-        with self.assertRaisesRegex(ValueError, "verification"):
+        config["vlm_prompts"]["verification"] = {"system_prompt": "Check release and disappearance."}
+        with self.assertRaisesRegex(ValueError, "harness builds the verifier"):
             prepare_generated_task_config(config, catalog, task_name="BinFill")
-        config["vlm_prompts"]["verification"] = dict(verify, system_prompt="Return next_subgoal_key")
-        with self.assertRaisesRegex(ValueError, "only evaluate"):
+        del config["vlm_prompts"]["verification"]
+        put = next(s for s in config["subgoals"] if s["action_name"] == "solve_put_into_bin")
+        put["acceptance"]["success_conditions"] = ["The final gripper is visibly empty."]
+        with self.assertRaisesRegex(ValueError, "acceptance arrays empty"):
             prepare_generated_task_config(config, catalog, task_name="BinFill")
 
     def test_binfill_followup_separates_verification_from_grounding(self) -> None:
@@ -217,7 +216,7 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         self.assertIn("capture_mode=single and frame_count=1", final_check)
         self.assertIn("must be empty or contain exactly one policy", final_check)
         self.assertIn("the colored cubes are visible; the containers then return", final_check)
-        self.assertIn("each of vlm_prompts.first_planning, vlm_prompts.verification and vlm_prompts.followup_planning", final_check)
+        self.assertIn("each of vlm_prompts.first_planning and vlm_prompts.followup_planning", final_check)
         self.assertIn("arguments.grasp_reference", messages[0]["content"])
 
     def test_direct_prompt_includes_multi_keyframe_example_with_source_evidence(self) -> None:

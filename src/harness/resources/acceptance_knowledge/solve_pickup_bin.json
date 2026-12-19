@@ -1,13 +1,13 @@
 {
   "action_name": "solve_pickup_bin",
   "success_conditions": [
-    "The gripper still physically holds the target container at the end.",
-    "The target container has lifted clear of its support."
+    "The gripper still physically holds the requested container at the end.",
+    "The requested container has lifted clear of its support."
   ],
   "failure_cases": [
     {
       "id": "empty_grasp",
-      "condition": "The gripper lifts away empty while the target container stays on its support."
+      "condition": "The gripper lifts away empty while the requested container stays on its support."
     },
     {
       "id": "slip",

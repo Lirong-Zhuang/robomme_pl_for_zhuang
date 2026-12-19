@@ -347,9 +347,9 @@ def _validate_task_config(
             )
 
     prompts = config["vlm_prompts"]
-    if set(prompts) != {"first_planning", "verification", "followup_planning"}:
+    if set(prompts) != {"first_planning", "followup_planning"}:
         raise ValueError(
-            "vlm_prompts must contain exactly first_planning, verification and followup_planning"
+            "vlm_prompts must contain exactly first_planning and followup_planning"
         )
     selected_action_names = {subgoal["action_name"] for subgoal in subgoals}
     for prompt_name in ("first_planning", "followup_planning"):
