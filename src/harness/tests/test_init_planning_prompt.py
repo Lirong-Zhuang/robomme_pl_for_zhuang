@@ -62,9 +62,11 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         first = restored["vlm_prompts"]["first_planning"]["user_prompt_template"]
         followup = restored["vlm_prompts"]["followup_planning"]["user_prompt_template"]
         self.assertIn("next_subgoal_key, next_subgoal, arguments, and grounding", first)
-        self.assertIn("{current_subgoal_sequence}", followup)
+        self.assertIn("{task_memory}", followup)
         self.assertIn("{verification_result}", followup)
-        self.assertIn("{recent_failures}", followup)
+        self.assertIn("{planning_policy}", followup)
+        self.assertIn("{planning_policy}", first)
+        self.assertNotIn("{task_state}", followup)
         for key in ("plan_progress", "expected_successor", "planning_mode"):
             self.assertNotIn(key, followup)
         self.assertEqual(set(restored["vlm_prompts"]), {"first_planning", "followup_planning"})
@@ -236,6 +238,14 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
                     dict(config, keyframes=policies), catalog,
                     task_name="ButtonUnmask", enforce_keyframe_scene_evidence=True,
                 )
+
+    def test_planner_policy_must_be_renderable(self) -> None:
+        resources = Path(__file__).resolve().parents[1] / "resources"
+        catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())
+        config = json.loads((resources / "task_config_examples" / "task_goal_only.json").read_text())
+        for key, value in (("ordering_rules", "rule"), ("ordering_rules", [" "]), ("stop_condition", "")):
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                validate_task_config(dict(config, planning={**config["planning"], key: value}), catalog)
 
     def test_generated_config_can_restore_a_missing_followup_input_template(self) -> None:
         resources = Path(__file__).resolve().parents[1] / "resources"
@@ -500,15 +510,12 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         followup = config["vlm_prompts"]["followup_planning"]
         first["user_prompt_template"] += '\nReturn {"grounding": null}.'
         del followup["user_prompt_template"]
-        followup["system_prompt"] = followup["system_prompt"].replace(
-            init_planning.REQUIRED_FOLLOWUP_STATE_PHRASE.capitalize(), ""
-        )
         repaired = prepare_generated_task_config(config, catalog, task_name="ButtonUnmaskSwap")
         for phase in ("first_planning", "followup_planning"):
             template = repaired["vlm_prompts"][phase]["user_prompt_template"]
             self.assertIn("{keyframe_policy}", template)
             self.assertNotIn('{"grounding": null}', template)
-        self.assertIn("{current_subgoal_sequence}", repaired["vlm_prompts"]["followup_planning"]["user_prompt_template"])
+        self.assertIn("{task_memory}", repaired["vlm_prompts"]["followup_planning"]["user_prompt_template"])
 
         config["verification"]["interval"] = 0
         with self.assertRaisesRegex(ValueError, "verification.interval must be a positive integer"):

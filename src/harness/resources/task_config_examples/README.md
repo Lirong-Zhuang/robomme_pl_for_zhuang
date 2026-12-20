@@ -50,17 +50,15 @@ image. Demonstration and keyframe tasks retain their visual references.
   Every sequence entry uses the same three fields. For a grasp in a video-derived
   list, its arguments include a `grasp_reference` with the target's coordinates
   and visible color in the execution-start overall image.
-- `followup_planning` consumes the validated `{verification_result}` together
-  with the completed subgoals in `{task_state}` and prior `{recent_failures}`.
-  Both histories exclude this attempt. Apply the verdict once. The planner
-  infers remaining work from the task rules, history and live evidence and
-  selects the next key, text, arguments and current-image grounding. For
-  keyframe tasks it also selects keyframe_save and returns keyframe_description
-  describing the saved frame, or null if none. Keep task-specific sequencing
-  rules in the system prompt and labeled inputs in the user template. Only
-  `completed` counts toward the goal. On `in_progress`, preserve the current
-  key, text, arguments, identity and repetition while updating the live point.
-  A point supplied for a conflicting target is discarded before validation.
+- Both planners receive `{planning_policy}` directly from Init with the original
+  `ordering_rules` and `stop_condition`.
+- `followup_planning` receives `{task_memory}` and `{verification_result}`.
+  The sequence already reflects this verdict. Select an open instance using
+  `next_subgoal_id` and provide fresh `grounding`. Keep the same active ID on
+  `in_progress`. Use `NEW` with the key, text and arguments for an additional
+  step or `STOP` to finish. Use `supersede_ids` only for explicitly replaced
+  pending or failed steps. For keyframe tasks also return `keyframe_save` and
+  `keyframe_description`, both null when no frame is saved.
 
 Only the selected grasp requires VLM `grounding`. The harness renders its role,
 color policy, and coordinate convention from the action catalog and runner settings.
@@ -92,14 +90,14 @@ Object identity and operational notes are intentionally separate:
 
 Runtime memory is split into two files inside each episode directory:
 
-- `task_state.json` is the complete, atomically replaced internal working state used
-  for execution and recovery. It is not copied into a follow-up prompt. The runtime
-  derives `{task_state}` as only an ordered JSON list of previously completed
-  subgoal text strings; current/in_progress/failed subgoals, coordinates, grounding,
-  action details, paths, and event metadata are excluded.
-- `{recent_failures}` contains up to three prior failed executions, oldest first.
-  Each entry records the subgoal instance, key, text, attempt number, failure ID
-  and verification description. Rejected model replies never add entries.
+- `task_state.json` stores the internal `task_state.v3` snapshot. The verifier
+  receives prior completed texts in execution order in `{task_state}`. For each
+  follow-up, the harness projects the verdict onto a private snapshot. It sends
+  `subgoal_sequence`, `last_executed_id`, `completed_order` and `recent_failures`
+  in `{task_memory}`. Each instance has its own ID, attempt number and status
+  (`pending`, `active`, `completed`, `failed` or `superseded`). The latest three
+  prior failures retain the ID, key, text, attempt, failure ID and description.
+  The state changes once a valid transition is accepted.
 - `task_events.jsonl` is an append-only detailed event log read only for audit,
   recovery, or explicit history lookup.
 

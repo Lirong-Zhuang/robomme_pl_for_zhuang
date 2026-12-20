@@ -103,6 +103,7 @@ _ALLOWED_INFORMATION_SOURCES = {
 }
 _FIRST_PLANNING_PLACEHOLDERS = {
     "{task_goal}",
+    "{planning_policy}",
     "{current_observations}",
 }
 _KEYFRAME_FIRST_PLANNING_PLACEHOLDERS = {
@@ -111,14 +112,7 @@ _KEYFRAME_FIRST_PLANNING_PLACEHOLDERS = {
     "{saved_keyframe}",
 }
 _FOLLOWUP_PLANNING_PLACEHOLDERS = {
-    "{task_goal}",
-    "{task_state}",
-    "{current_subgoal_key}",
-    "{current_subgoal}",
-    "{verification_result}",
-    "{recent_failures}",
-    "{current_observation}",
-    "{current_subgoal_sequence}",
+    "{task_goal}", "{planning_policy}", "{task_memory}", "{verification_result}", "{current_observation}",
 }
 _KEYFRAME_FOLLOWUP_PLACEHOLDERS = {
     *_FOLLOWUP_PLANNING_PLACEHOLDERS,
@@ -352,20 +346,8 @@ def _validate_task_config(
     selected_action_names = {subgoal["action_name"] for subgoal in subgoals}
     for prompt_name in ("first_planning", "followup_planning"):
         system_prompt = prompts[prompt_name]["system_prompt"]
-        system_prompt_casefold = " ".join(system_prompt.casefold().split())
         if not re.search(r"(?im)^[ \t]*(?:#{1,6}[ \t]+)?VLM grounding[ \t]*:?[ \t]*$", system_prompt):
             raise ValueError(f"{prompt_name} system prompt must include a VLM grounding heading")
-        if prompt_name == "followup_planning":
-            required_state_phrase = (
-                "the task_state input contains only an ordered json list of "
-                "previously completed subgoal texts; it never contains grounding "
-                "coordinates or execution details."
-            )
-            if required_state_phrase not in system_prompt_casefold:
-                raise ValueError(
-                    "followup_planning system prompt omits the minimal "
-                    "completed-subgoal task_state contract"
-                )
         prompt_tokens = set(re.findall(r"\b[a-z][a-z0-9_]*\b", system_prompt))
         mentioned_subgoal_keys = subgoal_keys & prompt_tokens
         if mentioned_subgoal_keys != subgoal_keys:

@@ -1074,3 +1074,64 @@ def test_task_state_is_rejected_with_different_config(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="different task config"):
         reopened.current_execution()
 
+
+
+def _choose(memory, verdict, selected, **fields):
+    reply = {**verdict, "next_subgoal_id": selected, "grounding": _no_grounding(), **fields}
+    return memory.commit_followup(memory.canonicalize_planner_output(reply, first_plan=False))
+
+
+def test_repeated_steps_are_selected_by_id_and_preserve_unexecuted_instances(tmp_path):
+    memory = _memory(tmp_path)
+    plan = _first_plan_output()
+    plan["subgoal_sequence"] *= 2
+    memory.commit_first_plan(task_goal="Repeat.", planner_output=plan)
+    done = dict(status="completed", failure_id=None, description="Done.")
+    before = memory.load_state()
+    preview = memory.planner_memory(memory.current_execution(), done)
+    assert memory.load_state() == before
+    assert preview["completed_order"] == ["sg-0001"]
+    assert [s["status"] for s in preview["subgoal_sequence"]] == ["completed", "pending", "pending", "pending"]
+    for invalid in ("sg-0001", "sg-9999"):
+        with pytest.raises(ValueError, match="closed"):
+            _choose(memory, done, invalid)
+    with pytest.raises(ValueError, match="conflicts"):
+        _choose(memory, done, "sg-0004", next_subgoal_key="press_button")
+    with pytest.raises(ValueError, match="Cannot supersede"):
+        _choose(memory, done, "sg-0004", supersede_ids=["sg-0001"])
+    assert memory.load_state() == before
+    state = _choose(memory, done, "sg-0004")
+    assert [s["status"] for s in state["plan"]["sequence"]] == ["completed", "pending", "pending", "active"]
+    _choose(memory, done, "sg-0003", grounding=plan["grounding"])
+    state = _choose(memory, done, "sg-0002")
+    assert state["progress"]["completed_subgoal_ids"] == ["sg-0001", "sg-0004", "sg-0003"]
+    state = _choose(memory, done, "STOP")
+    assert [s["status"] for s in state["plan"]["sequence"]] == ["completed"] * 4
+
+
+def test_retries_and_new_steps_preserve_history_and_return_to_original_plan(tmp_path):
+    memory = _memory(tmp_path)
+    plan = _first_plan_output()
+    memory.commit_first_plan(task_goal="Recover.", planner_output=plan)
+    miss = dict(status="failed", failure_id="empty_grasp", description="Miss.")
+    original = memory.current_execution()
+    preview = memory.planner_memory(original, miss)
+    assert preview["subgoal_sequence"][0]["status"] == "failed"
+    assert preview["recent_failures"] == []
+    state = _choose(memory, miss, "sg-0001", grounding=plan["grounding"])
+    assert state["current_subgoal"]["attempt"] == 2
+    assert state["recent_failures"][0]["attempt"] == 1
+    with pytest.raises(RuntimeError, match="different attempt"):
+        memory.planner_memory(original, miss)
+    state = _choose(memory, miss, "NEW", supersede_ids=["sg-0001"], next_subgoal_key="pickup_cube",
+                    next_subgoal="pick up the second red cube", arguments={"ordinal": "second", "color": "red"},
+                    grounding=plan["grounding"])
+    assert [s["status"] for s in state["plan"]["sequence"]] == ["superseded", "pending", "active"]
+    assert state["current_subgoal"]["instance_id"] == "sg-0003"
+    assert [f["attempt"] for f in state["recent_failures"]] == [1, 2]
+    done = dict(status="completed", failure_id=None, description="Recovered.")
+    with pytest.raises(ValueError, match="closed"):
+        _choose(memory, done, "sg-0001")
+    state = _choose(memory, done, "sg-0002")
+    assert state["progress"]["completed_subgoal_ids"] == ["sg-0003"]
+    assert state["current_subgoal"]["instance_id"] == "sg-0002"

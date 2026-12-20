@@ -3,7 +3,7 @@
 The VLM plans with stable ``subgoal_key`` values and ordinary-language subgoals.
 This module resolves trusted actions and acceptance criteria from the task config,
 keeps the complete internal ``task_state.json`` for execution and recovery, derives
-completed subgoals and recent failures for follow-up calls, and appends detailed events
+a status-bearing plan and recent failures for follow-up calls, and appends detailed events
 to ``task_events.jsonl`` for audit or recovery.
 
 The implementation assumes one writer per episode directory. It never executes an
@@ -42,7 +42,7 @@ _FOLLOWUP_STATUSES = {"completed", "in_progress", "failed"}
 _SUBGOAL_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 _STOP_KEY = "STOP"
 _STOP_TEXT = "STOP"
-_TASK_STATE_SCHEMA_VERSION = "task_state.v2"
+_TASK_STATE_SCHEMA_VERSION = "task_state.v3"
 _PLANNER_SUBGOAL_FIELDS = {"subgoal_key", "subgoal", "arguments"}
 _FIRST_PLAN_FIELDS = {
     "subgoal_sequence",
@@ -598,6 +598,8 @@ class TaskMemory:
         expected_fields = set(
             _FIRST_PLAN_FIELDS if first_plan else _FOLLOWUP_FIELDS
         )
+        if not first_plan:
+            expected_fields.update({"next_subgoal_id", "supersede_ids"} & output.keys())
         if self.uses_keyframes:
             expected_fields.add(_KEYFRAME_SAVE_FIELD)
         if not first_plan and "failure_id" not in output:
@@ -621,6 +623,8 @@ class TaskMemory:
                 raise RuntimeError("cannot verify after STOP")
             verdict = {name: output[name] for name in ("description", "status", "failure_id")}
             output.update(self.canonicalize_verification(verdict, current))
+            if "next_subgoal_id" in output:
+                self._expand_instance_selection(output)
             if output["status"] == "in_progress":
                 # Restoring the current subgoal must not reassign another target's
                 # point to it. Let normal grounding validation request a fresh point.
@@ -720,6 +724,8 @@ class TaskMemory:
             self._new_instance(resolved, number=index + 1)
             for index, resolved in enumerate(resolved_sequence)
         ]
+        sequence[0]["status"] = "active"
+        sequence[0]["attempt"] = 1
         plan_id = "plan-0001"
         event = self.event_log.append(
             "plan_created",
@@ -741,6 +747,7 @@ class TaskMemory:
                 "sequence": sequence,
                 "current_index": 0,
                 "next_instance_number": len(sequence) + 1,
+                "initial_length": len(sequence),
             },
             "current_subgoal": sequence[0],
             "current_grounding": grounding,
@@ -886,6 +893,7 @@ class TaskMemory:
         if current is None:
             raise RuntimeError("cannot commit follow-up after STOP")
         expected_fields = self._expected_output_fields(_FOLLOWUP_FIELDS)
+        expected_fields.update({"next_subgoal_id", "supersede_ids"} & planner_output.keys())
         if set(planner_output) != expected_fields:
             suffix = ", and keyframe_save" if self.uses_keyframes else ""
             raise ValueError(
@@ -942,6 +950,8 @@ class TaskMemory:
             status=status,
             current=current,
             next_resolved=next_resolved,
+            selected_id=planner_output.get("next_subgoal_id"),
+            supersede_ids=planner_output.get("supersede_ids", []),
         )
         state["current_grounding"] = grounding
         event = self.event_log.append(
@@ -952,6 +962,7 @@ class TaskMemory:
             failure_id=failure_id,
             description=description,
             next_subgoal=next_instance,
+            supersede_ids=planner_output.get("supersede_ids", []),
             grounding=grounding,
             keyframe_save=keyframe_save,
         )
@@ -1000,7 +1011,6 @@ class TaskMemory:
             "subgoal_start_observations": _json_copy(subgoal_start_observations),
             "recent_observations": _json_copy(recent_observations),
             "current_observation": _json_copy(current_observation),
-            "current_subgoal_sequence": _json_copy(state["plan"]["sequence"]),
         }
         if self.uses_keyframes:
             inputs["keyframe_policy"] = self._keyframe_policy_input(
@@ -1029,31 +1039,67 @@ class TaskMemory:
                     "subgoal": item["subgoal"],
                     "arguments": _json_copy(item.get("arguments", {})),
                 }
-                for item in state["plan"]["sequence"]
+                for item in state["plan"]["sequence"][:state["plan"]["initial_length"]]
             ]
         return inputs
 
     @staticmethod
     def _completed_subgoal_history(state: Mapping[str, Any]) -> list[str]:
-        """Return the minimal planner view of prior completed subgoals."""
+        """The verifier needs execution order, which can differ from plan order."""
+        by_id = {step["instance_id"]: step["subgoal"] for step in state["plan"]["sequence"]}
+        return [by_id[key] for key in state["progress"]["completed_subgoal_ids"]]
 
-        plan = state.get("plan")
-        progress = state.get("progress")
-        if not isinstance(plan, Mapping) or not isinstance(progress, Mapping):
-            raise ValueError("task state is missing plan/progress")
-        sequence = plan.get("sequence")
-        completed = progress.get("completed_subgoal_ids")
-        if not isinstance(sequence, list) or not isinstance(completed, list):
-            raise ValueError("task state has invalid sequence/completed subgoals")
-        completed_ids = set(completed)
-        history: list[str] = []
-        for item in sequence:
-            if not isinstance(item, Mapping):
-                raise ValueError("task state sequence item must be an object")
-            if item.get("instance_id") not in completed_ids:
-                continue
-            history.append(_required_string("completed subgoal", item.get("subgoal")))
-        return history
+    @staticmethod
+    def _apply_verdict(state: dict[str, Any], status: str) -> None:
+        """Apply once to a private snapshot, before any next step is activated."""
+        plan = state["plan"]
+        current = plan["sequence"][plan["current_index"]]
+        if current["instance_id"] != state["current_subgoal"]["instance_id"] or current["status"] != "active":
+            raise RuntimeError("active subgoal and plan cursor disagree")
+        current["status"] = "active" if status == "in_progress" else status
+        if status == "completed":
+            state["progress"]["completed_subgoal_ids"].append(current["instance_id"])
+
+    def planner_memory(self, execution: Mapping[str, Any], verdict: Mapping[str, Any]) -> dict[str, Any]:
+        """Project the current verdict for planning without committing a transition."""
+        state = self._required_state()
+        current = state["current_subgoal"]
+        if not current or any(current[k] != execution[k] for k in ("instance_id", "attempt")):
+            raise RuntimeError("verification belongs to a different attempt")
+        verdict = self.canonicalize_verification(verdict, execution)
+        self._apply_verdict(state, verdict["status"])
+        return {
+            "last_executed_id": current["instance_id"],
+            "subgoal_sequence": state["plan"]["sequence"],
+            "completed_order": state["progress"]["completed_subgoal_ids"],
+            "recent_failures": state["recent_failures"],
+        }
+
+    def _expand_instance_selection(self, output: dict[str, Any]) -> None:
+        """Resolve the selected ID before validating grounding. Never accept model-owned status."""
+        selected = _required_string("next_subgoal_id", output["next_subgoal_id"])
+        output["next_subgoal_id"] = selected
+        state = self._required_state()
+        current_id = state["current_subgoal"]["instance_id"]
+        if output["status"] == "in_progress" and selected != current_id:
+            raise ValueError(f"in_progress must retain {current_id}")
+        if selected == "NEW":
+            if output.get("next_subgoal_key") == _STOP_KEY:
+                raise ValueError("NEW requires an executable subgoal")
+            return
+        if selected == _STOP_KEY:
+            fields = {"next_subgoal_key": _STOP_KEY, "next_subgoal": _STOP_TEXT, "arguments": {}}
+        else:
+            self._apply_verdict(state, output["status"])
+            step = next((s for s in state["plan"]["sequence"] if s["instance_id"] == selected), None)
+            if step is None or step["status"] in {"completed", "superseded"}:
+                raise ValueError(f"Unknown or closed next_subgoal_id {selected!r}. Select an open instance.")
+            fields = {"next_subgoal_key": step["subgoal_key"], "next_subgoal": step["subgoal"],
+                      "arguments": step["arguments"]}
+        for key, value in fields.items():
+            if output.get(key) is not None and output[key] != value:
+                raise ValueError(f"{key} conflicts with selected instance {selected}")
+            output[key] = value
 
     def save_keyframe_selection(
         self,
@@ -1342,7 +1388,7 @@ class TaskMemory:
             raise RuntimeError("task state does not exist; commit the first plan first")
         if state.get("schema_version") != _TASK_STATE_SCHEMA_VERSION:
             raise RuntimeError(
-                "task state predates the required 2D grounding contract"
+                "task state lacks the v1.3.2 instance status contract"
             )
         if state.get("task_config", {}).get("sha256") != self.task_config_hash:
             raise RuntimeError("task state was created from a different task config")
@@ -1394,47 +1440,59 @@ class TaskMemory:
         status: str,
         current: dict[str, Any],
         next_resolved: ResolvedSubgoal | None,
+        selected_id: str | None,
+        supersede_ids: list[str],
     ) -> dict[str, Any] | None:
+        self._apply_verdict(state, status)
         plan = state["plan"]
-        current_index = plan["current_index"]
-
-        if status == "in_progress":
-            current["attempt"] += 1
-            plan["sequence"][current_index] = current
-            state["current_subgoal"] = current
-            return _json_copy(current)
-
-        if status == "completed":
-            completed_ids = state["progress"]["completed_subgoal_ids"]
-            if current["instance_id"] not in completed_ids:
-                completed_ids.append(current["instance_id"])
+        sequence = plan["sequence"]
+        indices = {step["instance_id"]: i for i, step in enumerate(sequence)}
+        if not isinstance(supersede_ids, list) or not all(isinstance(k, str) for k in supersede_ids):
+            raise ValueError("supersede_ids must be an array of instance IDs")
+        if supersede_ids and (not next_resolved or status == "in_progress"):
+            raise ValueError("Only a new planning decision may replace unfinished instances")
+        for key in supersede_ids:
+            if key not in indices or sequence[indices[key]]["status"] not in {"pending", "failed"}:
+                raise ValueError(f"Cannot supersede {key!r}. Only pending or failed instances can be replaced.")
+            sequence[indices[key]]["status"] = "superseded"
 
         if next_resolved is None:
+            if selected_id not in (None, _STOP_KEY):
+                raise ValueError("STOP requires next_subgoal_id=STOP")
             state["current_subgoal"] = None
-            plan["current_index"] = len(plan["sequence"])
+            plan["current_index"] = len(sequence)
             return None
 
-        if status == "failed" and self._same_subgoal(current, next_resolved):
-            current["attempt"] += 1
-            plan["sequence"][current_index] = current
-            state["current_subgoal"] = current
-            return _json_copy(current)
+        if selected_id is None:
+            # Older semantic callers can reuse an unambiguous open step. Never guess
+            # which of several identical pending instances the planner meant.
+            matches = [s["instance_id"] for s in sequence
+                       if s["status"] in {"pending", "active", "failed"} and self._same_subgoal(s, next_resolved)]
+            if current["instance_id"] in matches:
+                selected_id = current["instance_id"]
+            elif len(matches) > 1:
+                raise ValueError("Multiple open instances match. Specify next_subgoal_id.")
+            else:
+                selected_id = matches[0] if matches else "NEW"
 
-        candidate_index = current_index + 1
-        if candidate_index < len(plan["sequence"]):
-            candidate = plan["sequence"][candidate_index]
-            if self._same_subgoal(candidate, next_resolved):
-                plan["current_index"] = candidate_index
-                state["current_subgoal"] = candidate
-                return _json_copy(candidate)
-
-        number = plan["next_instance_number"]
-        next_instance = self._new_instance(next_resolved, number=number)
-        plan["next_instance_number"] = number + 1
-        plan["sequence"].append(next_instance)
-        plan["current_index"] = len(plan["sequence"]) - 1
-        state["current_subgoal"] = next_instance
-        return _json_copy(next_instance)
+        if selected_id == "NEW":
+            index = len(sequence)
+            sequence.append(self._new_instance(next_resolved, number=plan["next_instance_number"]))
+            plan["next_instance_number"] += 1
+        else:
+            if selected_id not in indices:
+                raise ValueError(f"Unknown next_subgoal_id: {selected_id!r}")
+            index = indices[selected_id]
+        step = sequence[index]
+        if status == "in_progress" and index != plan["current_index"]:
+            raise ValueError("in_progress must retain the active instance")
+        if step["status"] in {"completed", "superseded"} or not self._same_subgoal(step, next_resolved):
+            raise ValueError("Selected instance is closed or conflicts with the proposed subgoal")
+        step["status"] = "active"
+        step["attempt"] += 1
+        plan["current_index"] = index
+        state["current_subgoal"] = step
+        return _json_copy(step)
 
     @staticmethod
     def _new_instance(
@@ -1445,7 +1503,8 @@ class TaskMemory:
         return {
             "instance_id": f"sg-{number:04d}",
             **resolved.planner_payload(),
-            "attempt": 1,
+            "attempt": 0,
+            "status": "pending",
         }
 
     @staticmethod

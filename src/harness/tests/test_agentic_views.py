@@ -284,11 +284,13 @@ def test_initial_plan_keeps_only_required_views(evaluator, tmp_path, path):
              for i in range(3)]
     initial = ev._save_initial_planner_views(tmp_path, pairs=pairs, memory=memory, maximum=2)
     inputs = memory.build_first_planning_inputs(task_goal="Sample goal", current_observations=initial)
-    _, images = ev._build_planner_messages(
+    messages, images = ev._build_planner_messages(
         config, run_dir=tmp_path, prompt_name="first_planning", inputs=inputs,
         point_coordinate_space="pixel", contracts=ev.GroundingContractRegistry.from_catalog(ev.ACTION_CATALOG_PATH),
         resolver=memory.resolver,
     )
+    policy = json.JSONDecoder().raw_decode(messages[1]["content"].split("Planning policy from Init\n")[1])[0]
+    assert policy == {k: config["planning"][k] for k in ("ordering_rules", "stop_condition")}
     expected = [2] if memory.information_sources == ("task_goal",) else [0, 100, 2, 102]
     assert [int(iio.imread(image)[0, 0, 0]) for image in images] == expected
 
@@ -305,10 +307,11 @@ def test_followup_renders_each_source_once(evaluator, tmp_path, path):
     inputs = {
         "task_goal": "sample goal", "task_state": ["completed step"],
         "execution_context": {"current_arguments": {"color": "blue"}},
-        "recent_failures": [{"description": "Previous miss <image>", "failure_id": "empty_grasp"}],
+        "task_memory": {"subgoal_sequence": ["completed step", "sequence entry"],
+                        "recent_failures": [{"description": "Previous miss <image>", "failure_id": "empty_grasp"}]},
         "current_subgoal_key": "sample_key", "current_subgoal": "current step",
         "acceptance_criteria": {"success_conditions": ["sample condition"], "failure_cases": []},
-        "verification_parameters": config["verification"], "current_subgoal_sequence": ["sequence entry"],
+        "verification_parameters": config["verification"],
         "subgoal_start_observations": [frame("start")], "recent_observations": [frame("recent")],
         "current_observation": frame("final"),
     }
@@ -338,7 +341,10 @@ def test_followup_renders_each_source_once(evaluator, tmp_path, path):
     )
     system, user = (message["content"] for message in messages)
     assert "Use the supplied verification_result as final" in system
-    assert "keep the same key, text, arguments, target identity and repetition." in system
+    assert "keep the same active ID" in system
+    assert "next_subgoal_id" in system and "next_subgoal_id" in user
+    policy = json.JSONDecoder().raw_decode(user.split("Planning policy from Init\n")[1])[0]
+    assert policy == {k: config["planning"][k] for k in ("ordering_rules", "stop_condition")}
     assert ("keyframe_save" in system) == memory.uses_keyframes
     assert "description, status, failure_id, next_subgoal_key" not in system
     assert "sample condition" not in user and user.count("Object lifted.") == 1
@@ -481,7 +487,7 @@ def test_resume_requires_same_acceptance_library(evaluator, tmp_path, monkeypatc
     path = tmp_path / "test" / "same"
     for filename in ("run_config.json", "summary.json"):
         record = json.loads((path / filename).read_text())
-        assert record["agentic_version"] == "v1.3"
+        assert record["agentic_version"] == "v1.3.2"
         assert record["recent_failure_limit"] == 3
         assert record["pickup_gripper_gate"]["closed_threshold_m"] == 0.002
         assert record["bin_transfer_gripper_gate"] == {"sample_phase": "before_release", "closed_threshold_m": .002}
@@ -604,7 +610,8 @@ def split_followup(evaluator, tmp_path, request):
             commit=commit or memory.commit_followup, finger_positions=fingers, pre_release_finger_positions=pre_release,
         )
 
-    plan = {"next_subgoal_key": "press_button", "next_subgoal": "press the button",
+    plan = {"next_subgoal_id": "sg-0001" if memory.uses_keyframes else ("sg-0002" if is_bin else "NEW"),
+            "next_subgoal_key": "press_button", "next_subgoal": "press the button",
             "arguments": {}, "grounding": no_point}
     return run, memory, attempts, plan
 
@@ -635,11 +642,12 @@ def test_split_verifier_then_planner(split_followup):
 @pytest.fixture
 def pickup_followup(split_followup):
     run, memory, attempts, _ = split_followup
-    pickup = dict(next_subgoal_key="pickup_cube", next_subgoal="pick up the first green cube",
+    pickup = dict(next_subgoal_id="NEW", next_subgoal_key="pickup_cube", next_subgoal="pick up the first green cube",
                   arguments={"ordinal": "first", "color": "green"},
                   grounding={"status": "ok", "image_ref": "current_front",
                              "targets": {"object": {"point_xy": [120, 115], "color_hint": "green"}}})
     run(pickup, pre_release=[0, 0])
+    pickup["next_subgoal_id"] = memory.current_execution()["instance_id"]
     attempts.clear()
     return run, memory, attempts, pickup
 
@@ -706,7 +714,7 @@ def test_closed_pickup_repairs_missing_grounding_on_current_frame(evaluator, pic
 
 def test_planner_can_switch_target_after_empty_grasp(pickup_followup):
     run, memory, attempts, pickup = pickup_followup
-    other = dict(pickup, next_subgoal="pick up the second green cube",
+    other = dict(pickup, next_subgoal_id="NEW", next_subgoal="pick up the second green cube",
                  arguments={"ordinal": "second", "color": "green"})
     result = run(other, fingers=[0, 0])
     assert result["verification"]["output"]["failure_id"] == "empty_grasp"
@@ -717,7 +725,7 @@ def test_planner_can_switch_target_after_empty_grasp(pickup_followup):
 
 def test_planner_can_stop_after_failed_transfer_without_quota_override(split_followup):
     run, memory, attempts, plan = split_followup
-    stop = dict(plan, next_subgoal_key="STOP", next_subgoal="STOP")
+    stop = dict(plan, next_subgoal_id="STOP", next_subgoal_key="STOP", next_subgoal="STOP")
     result = run(stop, pre_release=[0, 0])
     assert result["verification"]["output"]["failure_id"] == "empty_transfer"
     assert result["recent_failures"] == []
@@ -742,7 +750,7 @@ def test_invalid_replies_do_not_record_phantom_failures(pickup_followup):
 def test_only_confirmed_closure_overrides_pickup(pickup_followup, fingers, closed):
     run, memory, attempts, _ = pickup_followup
     verdict = dict(description="Cube lifted.", status="completed", failure_id=None)
-    put = dict(next_subgoal_key="put_into_bin", next_subgoal="put it into the bin", arguments={},
+    put = dict(next_subgoal_id="sg-0001", next_subgoal_key="put_into_bin", next_subgoal="put it into the bin", arguments={},
                grounding={"status": "not_required", "image_ref": None, "targets": {}})
     result = run(verdict, put, fingers=fingers)
     assert [a["phase"] for a in attempts] == ["verification", "followup_planning"]
@@ -781,8 +789,8 @@ def test_bin_release_invalid_sample_never_uses_final_frame_or_counts(split_follo
 
 def test_recovery_rejects_another_empty_release_before_commit(split_followup):
     run, memory, attempts, plan = split_followup
-    release = dict(plan, next_subgoal_key="put_into_bin", next_subgoal="put it into the bin")
-    pickup = dict(next_subgoal_key="pickup_cube", next_subgoal="pick up the first green cube",
+    release = dict(plan, next_subgoal_id="sg-0001", next_subgoal_key="put_into_bin", next_subgoal="put it into the bin")
+    pickup = dict(next_subgoal_id="NEW", next_subgoal_key="pickup_cube", next_subgoal="pick up the first green cube",
                   arguments={"ordinal": "first", "color": "green"},
                   grounding={"status": "ok", "image_ref": "current_front",
                              "targets": {"object": {"point_xy": [120, 115], "color_hint": "green"}}})
@@ -806,7 +814,7 @@ def test_split_recheck_then_recover_and_plan_retry(split_followup):
     run, memory, attempts, _ = split_followup
     uncertain = dict(description="Occluded.", status="in_progress", failure_id=None)
     failed = dict(description="Empty throughout.", status="failed", failure_id="empty_transfer")
-    recover = dict(next_subgoal_key="pickup_cube", next_subgoal="pick up the first red cube",
+    recover = dict(next_subgoal_id="NEW", next_subgoal_key="pickup_cube", next_subgoal="pick up the first red cube",
                    arguments={"ordinal": "first", "color": "red"},
                    grounding={"status": "ok", "image_ref": "current_front",
                               "targets": {"object": {"point_xy": [120, 115], "color_hint": "red"}}})
@@ -854,3 +862,21 @@ def test_in_progress_keeps_capture_evidence_separate_from_verdict(split_followup
     assert memory.load_state()["last_verification"]["description"] == verdict["description"]
     assert result["planning"]["output"]["keyframe_description"] == captured
     assert result["output"]["keyframe_save"] == "recent_0_front"
+
+
+def test_planner_retries_use_the_same_post_verdict_memory_and_commit_once(split_followup):
+    run, memory, attempts, plan = split_followup
+    valid = {"next_subgoal_id": "sg-0002", "grounding": plan["grounding"]}
+    result = run(dict(valid, next_subgoal_id="sg-0001"), valid, pre_release=[.017, .018])
+    assert len(attempts) == 2 and "closed" in attempts[0]["validation_error"]
+    for attempt in attempts:
+        text = attempt["messages"][1]["content"]
+        preview = json.JSONDecoder().raw_decode(text.split("Task memory after this attempt\n")[1])[0]
+        assert preview == result["task_memory"]
+        assert preview["last_executed_id"] == "sg-0001"
+        assert preview["completed_order"] == ["sg-0001"]
+        assert [s["status"] for s in preview["subgoal_sequence"]] == ["completed", "pending"]
+    assert set(result["planning"]["output"]) == {"next_subgoal_id", "grounding"}
+    assert result["output"]["next_subgoal"] == attempts[-1]["output"]["next_subgoal"] == "press the button"
+    assert memory.load_state()["progress"]["completed_subgoal_ids"] == ["sg-0001"]
+    assert memory.current_execution()["instance_id"] == "sg-0002"

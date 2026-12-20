@@ -56,7 +56,6 @@ from harness.grounding_prompt import render_grounding_prompt
 from harness.grounding_prompt import render_subgoal_arguments
 from harness.init_planning import ACTION_CATALOG_PATH
 from harness.init_planning import EXAMPLE_MODES
-from harness.init_planning import REQUIRED_FOLLOWUP_STATE_PHRASE
 from harness.init_planning import init_prompt_version
 from harness.init_planning import run_init_planning
 from harness.init_planning import validate_task_config
@@ -222,7 +221,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--init-wrist", type=int, choices=(0, 1), default=0)
     parser.add_argument("--planner-attempts", type=int, default=3)
     parser.add_argument("--save-dir", type=Path, default=Path("runs/evaluation/agentic_v1.3"))
-    parser.add_argument("--run-name", type=_safe_name, default="test_v1.3")
+    parser.add_argument("--run-name", type=_safe_name, default="test_v1.3.2")
     parser.add_argument(
         "--overwrite", action=argparse.BooleanOptionalAction, default=False
     )
@@ -422,6 +421,8 @@ def _prediction_log(output: Mapping[str, Any], *, current_subgoal: str | None) -
         "current_subgoal": current_subgoal,
         "next_subgoal": output.get("next_subgoal"),
     }
+    if "next_subgoal_id" in output:
+        prediction["next_subgoal_id"] = output["next_subgoal_id"]
     if "status" in output:
         prediction.update(status=output["status"], failure_id=output.get("failure_id"))
     grounding = output.get("grounding")
@@ -846,7 +847,7 @@ def _render_prompt_inputs(
         if field_name not in inputs:
             raise ValueError(f"planner input is missing {field_name!r}")
         if field_name in {"acceptance_criteria", "verification_result", "execution_context",
-                          "recent_failures"}:
+                          "planning_policy", "task_memory"}:
             # Text from a model cannot introduce extra vision tokens.
             rendered[field_name] = json.dumps(
                 inputs[field_name], ensure_ascii=False, separators=(",", ":")
@@ -893,13 +894,12 @@ def _build_planner_messages(
     template = prompt["user_prompt_template"]
     system_prompt = prompt["system_prompt"]
     first_plan = prompt_name == "first_planning"
-    user_prompt, image_paths = _render_prompt_inputs(template, inputs, run_dir)
+    policy = {k: task_config["planning"][k] for k in ("ordering_rules", "stop_condition")}
+    user_prompt, image_paths = _render_prompt_inputs(template, {**inputs, "planning_policy": policy}, run_dir)
     system_prompt = render_grounding_prompt(
-        system_prompt, task_config["subgoals"], contracts.contract, point_coordinate_space
+        system_prompt, task_config["subgoals"], contracts.contract, point_coordinate_space,
+        use_instance_ids=not first_plan,
     )
-    if not first_plan:
-        if REQUIRED_FOLLOWUP_STATE_PHRASE not in " ".join(system_prompt.casefold().split()):
-            system_prompt += "\n\n" + REQUIRED_FOLLOWUP_STATE_PHRASE.capitalize()
     system_prompt += "\n\n" + render_subgoal_arguments(resolver, first_plan=first_plan)
     if "keyframe_policy" in inputs:
         system_prompt += (
@@ -1351,6 +1351,8 @@ def _infer_followup(
         for phase in ("verification", "followup_planning")
     }
 
+    decision: dict[str, Any] = {}
+
     def log_attempt(phase: str, item: dict[str, Any]) -> None:
         totals = timings[phase]
         totals["attempts"] += 1
@@ -1359,6 +1361,10 @@ def _infer_followup(
         evidence = inputs
         if phase == "followup_planning" and not memory.uses_keyframes:
             evidence = {"current_observation": planner_inputs["current_observation"]}
+        if phase == "followup_planning" and not item.get("validation_error"):
+            # Resolve ID-only predictions for the developer log without changing the model reply.
+            fields = {k: decision[k] for k in ("next_subgoal_key", "next_subgoal", "arguments")}
+            item = {**item, "output": {**item["output"], **fields}}
         record_attempt({**item, **gate_log, "phase": phase, "image_inputs": evidence})
 
     def verify(reply: dict[str, Any], _attempt: int) -> None:
@@ -1380,7 +1386,9 @@ def _infer_followup(
             attempt_callback=lambda item: log_attempt("verification", item),
             episode_deadline=episode_deadline,
         )
-    planner_inputs = {**inputs, "verification_result": verdict}
+    # Freeze one post-verdict preview for all retries. Only a valid plan writes state.
+    preview = memory.planner_memory(execution, verdict)
+    planner_inputs = {**inputs, "verification_result": verdict, "task_memory": preview}
     if memory.information_sources == ("task_goal",) and "overall" in inputs["current_observation"]:
         # Leave verifier evidence intact. Keep wrist-only camera experiments usable.
         planner_inputs["current_observation"] = {
@@ -1391,11 +1399,12 @@ def _infer_followup(
         inputs=planner_inputs,
         point_coordinate_space=point_coordinate_space, contracts=contracts, resolver=memory.resolver,
     )
-    decision: dict[str, Any] = {}
 
     def plan(reply: dict[str, Any], _attempt: int) -> None:
         if verdict.keys() & reply.keys():
             raise ValueError("Return only the next plan. Omit description, status and failure_id.")
+        if "next_subgoal_id" not in reply:
+            raise ValueError("Select next_subgoal_id from task_memory or use NEW or STOP")
         combined = memory.canonicalize_planner_output({**reply, **verdict}, first_plan=False)
         if combined.get("keyframe_save") is not None:
             description = reply.get("keyframe_description")
@@ -1412,7 +1421,8 @@ def _infer_followup(
     )
     return {
         "view_counts": counts,
-        "recent_failures": planner_inputs["recent_failures"],
+        "recent_failures": preview["recent_failures"],
+        "task_memory": preview,
         "output": decision,
         "verification": {
             "output": verdict, "raw_response": verification_raw, **timings["verification"],
@@ -1476,7 +1486,7 @@ def _write_information_source_artifacts(
                 "subgoal": item["subgoal"],
                 "arguments": item.get("arguments", {}),
             }
-            for item in state["plan"]["sequence"]
+            for item in state["plan"]["sequence"][:state["plan"]["initial_length"]]
         ]
         _write_json(directory / "video_subgoal_list.json", sequence)
     if memory.uses_keyframes:
@@ -2449,7 +2459,7 @@ def main() -> None:
     f2g_health = F2GClient(base_url=args.f2g_url).health()
     example_mode = args.task_config_example_mode if args.use_task_config_examples else "disabled"
     requested_config = {
-        "agentic_version": "v1.3",
+        "agentic_version": "v1.3.2",
         "recent_failure_limit": RECENT_FAILURE_LIMIT,
         "pickup_gripper_gate": {"closed_threshold_m": DEFAULT_GRIPPER_ENDPOINT_BUFFER},
         "bin_transfer_gripper_gate": {

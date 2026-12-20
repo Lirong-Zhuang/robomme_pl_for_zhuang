@@ -38,6 +38,8 @@ def render_grounding_prompt(
     subgoals: list[dict[str, Any]],
     contract_for: Callable[[str], Mapping[str, Any]],
     coordinate_space: str,
+    *,
+    use_instance_ids: bool = False,
 ) -> str:
     grasps = []
     for subgoal in subgoals:
@@ -52,7 +54,7 @@ def render_grounding_prompt(
         'For every key, use {"status":"not_required","image_ref":null,"targets":{}}.',
     ]
     if grasps:
-        lines.insert(1, "Ground the selected next_subgoal_key. Only these keys require a point:")
+        lines.insert(1, "Only these subgoal keys require a point:")
         lines[2:2] = [f"- {key}: {grasp_requirements(contract)}" for key, contract in grasps]
         key, contract = grasps[0]
         targets = {
@@ -66,7 +68,7 @@ def render_grounding_prompt(
             for target in contract["targets"]
         }
         example = json.dumps({
-            "next_subgoal_key": key,
+            **({"next_subgoal_id": "<selected instance ID>"} if use_instance_ids else {"next_subgoal_key": key}),
             "grounding": {"status": "ok", "image_ref": "current_front", "targets": targets},
         }, separators=(",", ":")).replace('["x","y"]', '[x,y]')
         lines.extend((
@@ -102,7 +104,7 @@ def render_subgoal_arguments(resolver: SubgoalResolver, *, first_plan: bool) -> 
     if first_plan:
         lines.append("Apply this to every subgoal_sequence entry and to its selected first entry.")
     else:
-        lines.append("Apply this to the selected next subgoal. For STOP use arguments={}.")
+        lines.append("Only NEW needs arguments. Existing IDs retain their stored arguments.")
     for key in resolver.keys:
         lines.append(f"- {key}: {json.dumps(resolver.argument_names(key))}")
     return "\n".join(lines)
@@ -111,14 +113,20 @@ def render_subgoal_arguments(resolver: SubgoalResolver, *, first_plan: bool) -> 
 def render_followup_output(*, uses_keyframes: bool) -> str:
     lines = [
         "Use the supplied verification_result as final. Do not reassess or return the verdict.",
-        "task_state lists prior completions. recent_failures lists prior failed attempts, oldest first. "
-        "Both exclude this attempt. Apply the current verdict once. Only completed actions satisfy the goal.",
-        "Infer remaining work from the goal, task rules and verified history. The sequence may include "
-        "unexecuted steps. Choose the next subgoal and target using current evidence. "
-        "On failure, consider prior attempts and decide how to recover. Ground any grasp in the current image.",
-        "An empty hand cannot transfer or release an object. Never repeat an uncertain release.",
-        "If in_progress, keep the same key, text, arguments, target identity and repetition.",
-        "Only when finished or unrecoverable, set next_subgoal_key and next_subgoal to STOP with arguments={}.",
+        "Follow planning_policy.ordering_rules and stop_condition from Init. Use these rules over examples.",
+        "task_memory.last_executed_id identifies the action just evaluated. Its status already includes "
+        "this verdict. completed_order lists completed IDs in execution order. recent_failures contains "
+        "only prior failures. Never count the current action twice.",
+        "Read subgoal_sequence by instance_id. Equal texts at different IDs are different steps. "
+        "After completion normally choose the next pending step in plan order. Check for unfinished "
+        "requirements before a final action. Adapt if the plan is incomplete or invalidated by new evidence.",
+        "For an existing step return next_subgoal_id and grounding. Select a pending or failed ID. "
+        "Never select completed or superseded IDs. If in_progress, keep the same active ID. "
+        "Ground each grasp in the current image. An empty hand cannot transfer or release an object.",
+        'For a missing or recovery step use next_subgoal_id="NEW" and supply next_subgoal_key, '
+        "next_subgoal and arguments. To replace obsolete pending or failed steps include their IDs "
+        "in supersede_ids. Omit this field otherwise. Never output the sequence or edit statuses.",
+        'Use next_subgoal_id="STOP" only when finished or unrecoverable.',
         'Use "ok", "ambiguous", and "not_required" only in grounding.status for the next action.',
     ]
     if uses_keyframes:

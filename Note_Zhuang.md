@@ -25,14 +25,15 @@ The current workflow has three stages:
 
 ### Agentic v1.3 development checklist
 
-The planner uses the task rules, existing plan, completed subgoals, live
-observations and current verdict to choose the next action. It also receives
-up to three prior failed attempts, oldest first. Both histories exclude the
-current verdict until the transition commits. The harness still checks
-physical prerequisites and validates the response format.
+Both planning phases receive Init's ordering rules and stop condition directly.
+The harness assigns each planned step a stable ID and maintains its status.
+Follow-up planning receives a preview of the sequence after verification,
+completion order, the last executed ID and up to three prior failures. All
+response retries see the same preview. A validated choice commits the change
+once. The planner selects an open ID, adds a step with `NEW`, or returns `STOP`.
 
-The default run is `runs/evaluation/agentic_v1.3/test_v1.3`. Generate fresh
-`task_config.v2` files with the v50 Init prompt. See the
+The default run is `runs/evaluation/agentic_v1.3/test_v1.3.2`. Generate fresh
+`task_config.v2` files with the v51 Init prompt. See the
 [v1.3 checklist](docs/agentic_v1.3_plan.md) for evaluation and remaining work.
 
 ### Agentic v1.2 development plan

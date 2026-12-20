@@ -21,7 +21,7 @@ from .task_description import get_task_description
 
 
 TASK_CONFIG_SCHEMA_VERSION = "task_config.v2"
-INIT_PROMPT_VERSION = "minimal_task_config_v50_planner_history"
+INIT_PROMPT_VERSION = "minimal_task_config_v51_instance_memory"
 DIRECT_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_direct_json_v1"
 ON_DEMAND_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_on_demand_examples_v3"
 
@@ -412,7 +412,7 @@ Object-role preservation requirement:
 
 Runtime VLM grounding:
 - In both planning system prompts, put a short section headed exactly ``VLM grounding`` immediately before the ``Output`` heading. The harness renders its final rules from the action catalog.
-- Return live grounding only for the selected next_subgoal_key. For actions with perception.mode=vlm_points, pair a grasp key with its top-level grounding example: status, image_ref, and targets with point_xy and color_hint per required role. A required point marks the visible center of the object or selected part in the current overall image. Use ambiguous if unclear. Use the action catalog's color policy for live grounding. For a video-derived list, retain the separate execution-start grasp_reference in the step arguments as specified above.
+- Return live grounding only for the selected step (key on the first call, instance ID on follow-up). For actions with perception.mode=vlm_points, pair a grasp key with its top-level grounding example: status, image_ref, and targets with point_xy and color_hint per required role. A required point marks the visible center of the object or selected part in the current overall image. Use ambiguous if unclear. Use the action catalog's color policy for live grounding. For a video-derived list, retain the separate execution-start grasp_reference in the step arguments as specified above.
 - For all other actions or STOP, show grounding as {{"status":"not_required","image_ref":null,"targets":{{}}}}. Keep the semantic target, order, side, and direction in the subgoal text and arguments as applicable. The executor supplies non-grasp geometry.
 - Use the catalog's role and color policy. Keep coordinate units and perception implementation out of the generated prompts. Copy semantic_arguments tokens such as left/right as specified by the catalog.
 
@@ -426,11 +426,12 @@ Runtime-placeholder contract (an exact source-dependent API):
   rename, or substitute placeholders. Requirements for enabled sources are additive.
 - The init planner itself must derive the reusable subgoal forms and their exact
   action mappings from the task description, representative task-goal examples,
-  and action-candidate resource. Inline those generated subgoals, mappings,
-  sequencing rules, applicable object roles, task notes, and keyframe rules directly
-  in the two planning system prompts. The runtime does not supply
-  planning_policy, subgoal_catalog, object_roles, or task_notes placeholders;
-  applicable object roles and task notes must be inlined.
+  and action-candidate resource. Include those mappings, relevant object roles,
+  task notes and keyframe rules in both system prompts. Write the task's ordering
+  requirements in planning.ordering_rules and its completion test in
+  planning.stop_condition. The runtime passes both fields verbatim as
+  {{planning_policy}} to both planners. Do not copy sequencing or stopping rules
+  from an example. Use the current task's policy as the authority.
 - Construct these fields in this order: first infer the current task's information
   sources and select its applicable trusted actions; next generate the top-level
   subgoals entries; only then write both planning prompts from those
@@ -448,16 +449,12 @@ Runtime-placeholder contract (an exact source-dependent API):
   for distinct objects. Keep subgoal keys fixed. Render iteration two to check that
   every repeated step carries "second".
 - In both planning system prompts, require every subgoal_key to be copied exactly
-  from the listed key set; arguments must never be appended to a key. For every
-  subgoal, include one compact phase-appropriate JSON example: subgoal_key,
-  natural-language subgoal, and arguments in first_planning, or the corresponding
-  next_subgoal fields in followup_planning. Include top-level grounding in selected-action
-  examples; keep first_planning sequence-entry examples semantic. A subgoal with no template or acceptance
-  placeholders must show ``"arguments":{{}}`` explicitly; a subgoal with arguments
-  must show exactly its required argument names and no others. Never use
-  function-call shorthand such as ``key(value)`` for either the key or subgoal text.
+  from the listed key set. Give semantic subgoal_sequence examples only in
+  first_planning. Follow-up selects existing instances by ID. Only a NEW step
+  needs next_subgoal_key, next_subgoal and arguments. Omit concrete follow-up
+  choices and sample instance IDs. The runtime supplies the output format.
 - The first_planning user template must contain exactly these runtime placeholders:
-  {{task_goal}} and {{current_observations}} when keyframes is empty. When keyframes
+  {{task_goal}}, {{planning_policy}} and {{current_observations}} when keyframes is empty. When keyframes
   is non-empty it must additionally contain {{keyframe_policy}} and
   {{saved_keyframe}}. keyframe_policy is a runtime object copied from the applicable
   task_config.keyframes entry and includes its task_config_ref and exact save_when
@@ -477,13 +474,11 @@ Runtime-placeholder contract (an exact source-dependent API):
   At follow-up use verification_result for the action outcome. Leave wrist and
   process evidence checks to the independent verifier.
 - The followup_planning user template must contain exactly these runtime
-  placeholders: {{task_goal}}, {{task_state}}, {{current_subgoal_key}},
-  {{current_subgoal}}, {{verification_result}}, {{current_observation}},
-  {{current_subgoal_sequence}} and {{recent_failures}}. The planner infers remaining
-  work and selects the next action from the task rules, history and live scene.
-  recent_failures lists prior failed attempts in chronological order, including
-  the subgoal, attempt number, failure_id and description. Both histories exclude
-  the current attempt. Apply verification_result once when deciding what remains.
+  placeholders: {{task_goal}}, {{planning_policy}}, {{task_memory}},
+  {{verification_result}} and {{current_observation}}. task_memory contains
+  subgoal_sequence with unique instance_id and execution status, completed_order,
+  last_executed_id and recent_failures. The latest verdict is already reflected
+  in that sequence. Use it once. Earlier failures are separate from this verdict.
   A separate verifier has already returned description,
   status (completed, in_progress or failed) and failure_id in verification_result.
   Treat that verdict as final. Do not request visual verification or output any of
@@ -492,7 +487,10 @@ Runtime-placeholder contract (an exact source-dependent API):
   {{subgoal_start_observations}} and {{recent_observations}} for keyframe capture.
   When video_subgoal_list is enabled also include {{video_subgoal_list}} as the
   locked video-derived ordered list. Never request robot state.
-  Require exactly next_subgoal_key, next_subgoal, arguments and grounding.
+  Require next_subgoal_id and grounding. Select an open instance_id for an
+  existing step, STOP to finish, or NEW to add a missing step. Only NEW needs
+  next_subgoal_key, next_subgoal and arguments. Optional supersede_ids can
+  retire obsolete pending or failed steps. The harness alone updates statuses.
   For keyframe tasks also require keyframe_save and keyframe_description
   (both null when no image is saved). On every
   keyframe-task call, inspect both the sliding-window observations and current
@@ -514,15 +512,6 @@ Runtime-placeholder contract (an exact source-dependent API):
   focused on labeled inputs. When saving a keyframe with save_description true,
   require keyframe_description to include the visible facts requested by description_instruction.
   The VLM must never output action_name.
-- In followup_planning, {{task_state}} is deliberately not the internal persisted
-  task-state object. It is only the ordered JSON list of previously completed
-  subgoal text strings, oldest to newest. The current subgoal is supplied separately
-  through {{current_subgoal}} and must not be duplicated in that list. Attempts marked
-  in_progress or failed are not entries. Both the follow-up system prompt and user
-  template must make this minimal meaning explicit. The follow-up system prompt
-  must include this exact sentence: ``The task_state input contains only an ordered
-  JSON list of previously completed subgoal texts; it never contains grounding
-  coordinates or execution details.``
 - In each generated planning system prompt, explicitly identify every non-goal information
   source selected in planning.information_sources as a necessary reference for
   subgoal planning together with task_goal. A keyframe task must plan from task_goal
@@ -535,9 +524,9 @@ Information-source transport is covered by the required conditional placeholders
 - Initial demonstration-video observations arrive inside first_planning's
   {{current_observations}}.
 - A video-derived subgoal list or strategy saved for later calls arrives explicitly
-  inside {{video_subgoal_list}}, never inside {{task_state}}.
+  inside {{video_subgoal_list}}, separate from {{task_memory}}.
 - Saved keyframes and their descriptions arrive explicitly inside
-  {{saved_keyframe}} for the current capture policy, never inside {{task_state}}.
+  {{saved_keyframe}} for the current capture policy, separate from {{task_memory}}.
   Harness supplies evidence from other saved policies separately and makes it
   available for planning; keep the generated placeholder set unchanged.
   For single capture saved_keyframe contains one image placeholder;

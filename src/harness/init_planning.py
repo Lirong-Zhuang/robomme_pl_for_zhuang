@@ -86,22 +86,10 @@ REQUIRED_TOP_LEVEL_FIELDS = {
 }
 ALLOWED_INFORMATION_SOURCES = {"task_goal", "video_subgoal_list", "keyframes"}
 PROMPT_PHASES = ("first_planning", "followup_planning")
-FIRST_PLACEHOLDERS = {"{task_goal}", "{current_observations}"}
+FIRST_PLACEHOLDERS = {"{task_goal}", "{planning_policy}", "{current_observations}"}
 FOLLOWUP_PLACEHOLDERS = {
-    "{task_goal}",
-    "{task_state}",
-    "{current_subgoal_key}",
-    "{current_subgoal}",
-    "{verification_result}",
-    "{recent_failures}",
-    "{current_observation}",
-    "{current_subgoal_sequence}",
+    "{task_goal}", "{planning_policy}", "{task_memory}", "{verification_result}", "{current_observation}",
 }
-REQUIRED_FOLLOWUP_STATE_PHRASE = (
-    "the task_state input contains only an ordered json list of previously "
-    "completed subgoal texts; it never contains grounding coordinates or "
-    "execution details."
-)
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -338,7 +326,7 @@ def prepare_generated_task_config(
                 continue
             sections = _runtime_user_sections(phase, uses_video=uses_video, uses_keyframes=uses_keyframes)
             expected = _template_fields("\n\n".join(sections))
-            if _template_fields(prompt.get("user_prompt_template")) != expected:
+            if phase == "followup_planning" or _template_fields(prompt.get("user_prompt_template")) != expected:
                 normalized[phase] = dict(prompt, user_prompt_template="\n\n".join(sections))
         config = dict(config, vlm_prompts=normalized)
     return validate_task_config(
@@ -366,7 +354,7 @@ def _template_fields(template: Any) -> set[str] | None:
 
 
 def _runtime_user_sections(phase: str, *, uses_video: bool, uses_keyframes: bool) -> list[str]:
-    sections = ["Task goal\n{task_goal}"]
+    sections = ["Task goal\n{task_goal}", "Planning policy from Init\n{planning_policy}"]
     if uses_video and phase == "followup_planning":
         sections.append("Locked video-derived planning reference\n{video_subgoal_list}")
     if uses_keyframes:
@@ -385,11 +373,8 @@ def _runtime_user_sections(phase: str, *, uses_video: bool, uses_keyframes: bool
         fields = "subgoal_sequence, next_subgoal_key, next_subgoal, arguments, and grounding"
     else:
         sections.extend((
-            "Previously completed subgoal texts before this attempt\n{task_state}",
-            "Executed subgoal\nKey: {current_subgoal_key}\nText: {current_subgoal}",
-            "Final verification_result for this attempt\n{verification_result}",
-            "Current subgoal sequence or known prefix\n{current_subgoal_sequence}",
-            "Recent failed attempts before this attempt, oldest first\n{recent_failures}",
+            "Task memory after this attempt\n{task_memory}",
+            "Verification of last_executed_id (already reflected in the sequence)\n{verification_result}",
         ))
         if uses_keyframes:
             sections.extend((
@@ -397,7 +382,7 @@ def _runtime_user_sections(phase: str, *, uses_video: bool, uses_keyframes: bool
                 "Chronological process frames for capture\n{recent_observations}",
             ))
         sections.append("Current post-action observation\n{current_observation}")
-        fields = "next_subgoal_key, next_subgoal, arguments, and grounding"
+        fields = "next_subgoal_id and grounding"
     if uses_keyframes:
         sections.append(
             "If the active policy can accept an eligible frame, return its exact supplied observation "
@@ -407,6 +392,10 @@ def _runtime_user_sections(phase: str, *, uses_video: bool, uses_keyframes: bool
         if phase == "followup_planning":
             fields += " and keyframe_description"
             sections.append("Describe the selected evidence in keyframe_description or use null if unsaved.")
+    if phase == "followup_planning":
+        return [*sections, f"Return one JSON object with {fields}. Use an open instance ID, NEW or STOP. "
+                "Only NEW needs next_subgoal_key, next_subgoal and arguments. "
+                "Optionally include supersede_ids for explicitly replaced steps."]
     return [*sections, f"Return one JSON object with exactly {fields}. Do not output action_name."]
 
 
@@ -457,6 +446,11 @@ def validate_task_config(
     planning = config.get("planning")
     if not isinstance(planning, Mapping):
         raise ValueError("planning must be an object")
+    rules = planning.get("ordering_rules")
+    if not isinstance(rules, list) or not all(isinstance(rule, str) and rule.strip() for rule in rules):
+        raise ValueError("planning.ordering_rules must be a list of non-empty strings")
+    if not isinstance(planning.get("stop_condition"), str) or not planning["stop_condition"].strip():
+        raise ValueError("planning.stop_condition must be non-empty text")
     sources = planning.get("information_sources")
     if (
         not isinstance(sources, list)
@@ -527,7 +521,7 @@ def validate_task_config(
                 raise ValueError("followup_planning must consume verification_result and return only planning fields")
             if re.search(r"\b(?:completed,\s*|(?:status is|if)\s+)incomplete\b", text):
                 raise ValueError("use in_progress instead of the legacy incomplete status")
-        # The runtime supplies the grounding section and task_state wording.
+        # The runtime supplies the grounding and instance selection contracts.
         tokens = set(re.findall(r"\b[a-z][a-z0-9_]*\b", system_prompt))
         if tokens & subgoal_keys != subgoal_keys:
             raise ValueError(f"{name} system prompt omits a subgoal key")
