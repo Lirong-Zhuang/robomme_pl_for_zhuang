@@ -51,8 +51,9 @@ image. Demonstration and keyframe tasks retain their visual references.
   list, its arguments include a `grasp_reference` with the target's coordinates
   and visible color in the execution-start overall image.
 - `followup_planning` consumes the validated `{verification_result}` together
-  with `{plan_progress}`, `{planning_mode}` and an advisory `{expected_successor}`.
-  Progress already includes this verdict. The planner uses live evidence and
+  with the completed subgoals in `{task_state}` and prior `{recent_failures}`.
+  Both histories exclude this attempt. Apply the verdict once. The planner
+  infers remaining work from the task rules, history and live evidence and
   selects the next key, text, arguments and current-image grounding. For
   keyframe tasks it also selects keyframe_save and returns keyframe_description
   describing the saved frame, or null if none. Keep task-specific sequencing
@@ -96,6 +97,9 @@ Runtime memory is split into two files inside each episode directory:
   derives `{task_state}` as only an ordered JSON list of previously completed
   subgoal text strings; current/in_progress/failed subgoals, coordinates, grounding,
   action details, paths, and event metadata are excluded.
+- `{recent_failures}` contains up to three prior failed executions, oldest first.
+  Each entry records the subgoal instance, key, text, attempt number, failure ID
+  and verification description. Rejected model replies never add entries.
 - `task_events.jsonl` is an append-only detailed event log read only for audit,
   recovery, or explicit history lookup.
 

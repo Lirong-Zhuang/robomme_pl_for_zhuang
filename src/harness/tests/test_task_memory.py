@@ -843,6 +843,8 @@ def test_completed_advances_and_resolves_next_action(tmp_path: Path) -> None:
         recent_observations=["recent"],
     )
     assert inputs["task_state"] == ["pick up the first red cube"]
+    assert inputs["execution_context"]["last_completed_grasp"] == _pickup_payload()
+    assert inputs["execution_context"]["previous_attempt"]["status"] == "completed"
 
 
 def test_followup_history_collects_multiple_completed_subgoals_in_order(
@@ -951,6 +953,34 @@ def test_failed_retry_does_not_mark_completion(tmp_path: Path) -> None:
         recent_observations=["recent"],
     )
     assert inputs["task_state"] == []
+
+
+def test_recent_failures_survive_reload_and_only_keep_last_three_attempts(tmp_path: Path) -> None:
+    memory = _memory(tmp_path)
+    memory.commit_first_plan(task_goal="Put one red cube into the bin.", planner_output=_first_plan_output())
+    retry = {
+        "status": "failed", "failure_id": "empty_grasp", "next_subgoal_key": "pickup_cube",
+        "next_subgoal": "pick up the first red cube", "arguments": {"ordinal": "first", "color": "red"},
+        "grounding": _point_grounding("object", color_hint="red"),
+    }
+    for i in range(1, 5):
+        memory.commit_followup(dict(retry, description=f"Miss {i}"))
+    memory = _memory(tmp_path)
+    memory.commit_followup(dict(retry, description="View unclear", status="in_progress", failure_id=None))
+    memory.commit_followup({
+        "status": "completed", "failure_id": None, "description": "Red cube lifted.",
+        "next_subgoal_key": "put_into_bin", "next_subgoal": "put it into the bin",
+        "arguments": {}, "grounding": _no_grounding(),
+    })
+    inputs = memory.build_followup_inputs(
+        verification_parameters={"k": 3}, subgoal_start_observations=["start"], recent_observations=["recent"],
+    )
+    assert inputs["task_state"] == [retry["next_subgoal"]]
+    assert inputs["recent_failures"] == [
+        {"instance_id": "sg-0001", "subgoal_key": "pickup_cube", "subgoal": retry["next_subgoal"],
+         "attempt": i, "failure_id": "empty_grasp", "description": f"Miss {i}"}
+        for i in (2, 3, 4)
+    ]
 
 
 def test_dynamic_followup_subgoal_is_appended_to_prefix_plan(tmp_path: Path) -> None:

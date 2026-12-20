@@ -305,7 +305,7 @@ def test_followup_renders_each_source_once(evaluator, tmp_path, path):
     inputs = {
         "task_goal": "sample goal", "task_state": ["completed step"],
         "execution_context": {"current_arguments": {"color": "blue"}},
-        "planning_mode": "ADVANCE", "plan_progress": {"current_step": 1}, "expected_successor": None,
+        "recent_failures": [{"description": "Previous miss <image>", "failure_id": "empty_grasp"}],
         "current_subgoal_key": "sample_key", "current_subgoal": "current step",
         "acceptance_criteria": {"success_conditions": ["sample condition"], "failure_cases": []},
         "verification_parameters": config["verification"], "current_subgoal_sequence": ["sequence entry"],
@@ -329,6 +329,7 @@ def test_followup_renders_each_source_once(evaluator, tmp_path, path):
     assert "sample goal" in text and "blue" in text
     assert verify[0]["content"] == ev.VERIFICATION_PROMPT
     assert "next_subgoal" not in verify[0]["content"] and "sample cue" not in text
+    assert "Previous miss" not in text
     inputs["verification_result"] = {"description": "Object lifted.", "status": "completed", "failure_id": None}
     messages, paths = ev._build_planner_messages(
         config, run_dir=tmp_path, prompt_name="followup_planning", inputs=inputs,
@@ -342,6 +343,9 @@ def test_followup_renders_each_source_once(evaluator, tmp_path, path):
     assert "description, status, failure_id, next_subgoal_key" not in system
     assert "sample condition" not in user and user.count("Object lifted.") == 1
     assert user.count("completed step") == user.count("sequence entry") == 1
+    assert user.count("Previous miss") == 1 and user.count("<image>") == len(paths)
+    for field in ("plan_progress", "expected_successor", "planning_mode", "remaining_by_color", "next_swing_side"):
+        assert field not in system + user
     assert user.count("locked identity") == int(memory.uses_video_subgoal_list)
     assert user.count("sample cue") == int(memory.uses_keyframes)
     assert [Path(p).stem for p in paths] == expected
@@ -477,7 +481,8 @@ def test_resume_requires_same_acceptance_library(evaluator, tmp_path, monkeypatc
     path = tmp_path / "test" / "same"
     for filename in ("run_config.json", "summary.json"):
         record = json.loads((path / filename).read_text())
-        assert record["agentic_version"] == "v1.2"
+        assert record["agentic_version"] == "v1.3"
+        assert record["recent_failure_limit"] == 3
         assert record["pickup_gripper_gate"]["closed_threshold_m"] == 0.002
         assert record["bin_transfer_gripper_gate"] == {"sample_phase": "before_release", "closed_threshold_m": .002}
         assert record["binfill_segmentation"] == {"method": "color_depth_flood_fill", "max_depth_jump_m": .015}
@@ -594,7 +599,7 @@ def split_followup(evaluator, tmp_path, request):
         client.infer_json.side_effect = [(reply, json.dumps(reply), 20, 25) for reply in replies]
         return ev._infer_followup(
             client=client, memory=memory, task_config=config, inputs=inputs, run_dir=tmp_path,
-            contracts=contracts, point_coordinate_space="pixel", attempts=2, native_step=17, task_name="PickHighlight" if memory.uses_keyframes else "BinFill",
+            contracts=contracts, point_coordinate_space="pixel", attempts=2, native_step=17,
             episode_deadline=time.monotonic() + 30, record_attempt=attempts.append,
             commit=commit or memory.commit_followup, finger_positions=fingers, pre_release_finger_positions=pre_release,
         )
@@ -654,7 +659,11 @@ def test_closed_pickup_skips_verifier_and_regrounds_each_retry(evaluator, pickup
         assert check["output"]["status"] == "failed" and check["output"]["failure_id"] == "empty_grasp"
         assert check["gripper_gate"]["finger_positions_m"] == pytest.approx(fingers.tolist())
         assert check["gripper_gate"]["fully_closed"] is True
-        assert result["planning_mode"] == "RETRY" and not any(result["view_counts"].values())
+        assert not any(result["view_counts"].values())
+        assert not {"plan_progress", "planning_mode", "expected_successor"} & result.keys()
+        assert [f["failure_id"] for f in result["recent_failures"]] == ["empty_transfer"] + ["empty_grasp"] * (n - 1)
+        assert [f["attempt"] for f in result["recent_failures"][1:]] == list(range(1, n))
+        assert attempts[-1]["messages"][1]["content"].count("empty_grasp") == n
         assert result["vlm_latency_ms"] == 20
         assert len(attempts) == n and attempts[-1]["phase"] == "followup_planning"
         assert "empty_grasp" in attempts[-1]["messages"][1]["content"]
@@ -666,7 +675,9 @@ def test_closed_pickup_skips_verifier_and_regrounds_each_retry(evaluator, pickup
         assert memory.load_state()["last_verification"]["failure_id"] == "empty_grasp"
     calls = []
     evaluator._append_vlm_developer_call(tmp_path / "log.json", calls, simulator_frame=17,
-                                         planner_inputs={}, attempt=attempts[-1])
+                                         planner_inputs={"recent_failures": result["recent_failures"]},
+                                         attempt=attempts[-1])
+    assert calls[0]["recent_failures"] == result["recent_failures"]
     assert calls[0]["gripper_gate"] == check["gripper_gate"]
     assert calls[0]["gate_verdict"] == check["output"]
 
@@ -693,15 +704,35 @@ def test_closed_pickup_repairs_missing_grounding_on_current_frame(evaluator, pic
     assert memory.current_execution()["grounding"]["targets"]["object"]["point_xy"] == [56, 70]
 
 
-def test_gate_rejects_skipped_or_changed_pickup(pickup_followup):
+def test_planner_can_switch_target_after_empty_grasp(pickup_followup):
     run, memory, attempts, pickup = pickup_followup
-    before = memory.load_state()
     other = dict(pickup, next_subgoal="pick up the second green cube",
                  arguments={"ordinal": "second", "color": "green"})
-    with pytest.raises(ValueError, match="Retry the same pickup"):
-        run(dict(pickup, next_subgoal_key="STOP"), other, fingers=[0, 0])
+    result = run(other, fingers=[0, 0])
+    assert result["verification"]["output"]["failure_id"] == "empty_grasp"
+    assert memory.current_execution()["arguments"] == other["arguments"]
+    assert memory.load_state()["recent_failures"][-1]["subgoal"] == pickup["next_subgoal"]
+    assert [a["phase"] for a in attempts] == ["followup_planning"]
+
+
+def test_planner_can_stop_after_failed_transfer_without_quota_override(split_followup):
+    run, memory, attempts, plan = split_followup
+    stop = dict(plan, next_subgoal_key="STOP", next_subgoal="STOP")
+    result = run(stop, pre_release=[0, 0])
+    assert result["verification"]["output"]["failure_id"] == "empty_transfer"
+    assert result["recent_failures"] == []
+    assert memory.current_execution() is None
+    assert len(attempts) == 1
+
+
+def test_invalid_replies_do_not_record_phantom_failures(pickup_followup):
+    run, memory, attempts, pickup = pickup_followup
+    before = memory.load_state()
+    invalid = dict(pickup, status="completed")
+    with pytest.raises(ValueError, match="Omit description"):
+        run(invalid, invalid, fingers=[0, 0])
+    assert len(attempts) == 2
     assert memory.load_state() == before
-    assert [a["phase"] for a in attempts] == ["followup_planning"] * 2
 
 
 @pytest.mark.parametrize("fingers,closed", [
@@ -734,7 +765,8 @@ def test_bin_release_advances_without_visual_verification(split_followup):
     assert check["output"]["status"] == "completed" and check["output"]["failure_id"] is None
     assert attempts[0]["gate_verdict"] == check["output"]
     assert not any(result["view_counts"].values())
-    assert result["planning_mode"] == "ADVANCE" and result["plan_progress"]["completed_cycles"] == 1
+    assert result["recent_failures"] == []
+    assert memory.load_state()["progress"]["completed_subgoal_ids"] == ["sg-0001"]
     assert memory.current_execution()["action_name"] == "solve_button"
 
 
@@ -757,14 +789,14 @@ def test_recovery_rejects_another_empty_release_before_commit(split_followup):
     result = run(release, pickup, fingers=[.04, .04], pre_release=[0, .002])
     assert [a["phase"] for a in attempts] == ["followup_planning", "followup_planning"]
     assert "Restore the grasp" in attempts[0]["validation_error"]
-    assert "RECOVER" in attempts[0]["messages"][1]["content"]
+    assert "RECOVER" not in attempts[0]["messages"][1]["content"]
     assert "Example only. Choose the next action" not in attempts[0]["messages"][0]["content"]
     assert result["verification"]["attempts"] == 0
     assert result["output"]["failure_id"] == "empty_transfer"
-    assert result["plan_progress"]["completed_cycles"] == 0
-    assert result["planning_mode"] == "RECOVER" and result["expected_successor"] is None
-    assert attempts[0]["guidance"] == attempts[1]["guidance"]
-    assert attempts[1]["guidance"]["plan_progress"] == result["plan_progress"]
+    assert result["recent_failures"] == []
+    assert len(memory.load_state()["recent_failures"]) == 1
+    assert attempts[0]["messages"][1]["content"].count("empty_transfer") == 1
+    assert attempts[1]["messages"][1]["content"].count("empty_transfer") == 1
     assert memory.current_execution()["arguments"]["color"] == "green"
     assert not memory.load_state()["progress"]["completed_subgoal_ids"]
 
@@ -789,6 +821,7 @@ def test_split_recheck_then_recover_and_plan_retry(split_followup):
     assert memory.current_execution()["subgoal_key"] == "pickup_cube"
     state = memory.load_state()
     assert state["last_verification"]["status"] == "failed"
+    assert [f["description"] for f in state["recent_failures"]] == [failed["description"]]
     assert not state["progress"]["completed_subgoal_ids"]
 
 

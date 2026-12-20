@@ -21,7 +21,7 @@ from .task_description import get_task_description
 
 
 TASK_CONFIG_SCHEMA_VERSION = "task_config.v2"
-INIT_PROMPT_VERSION = "minimal_task_config_v49_action_verifier"
+INIT_PROMPT_VERSION = "minimal_task_config_v50_planner_history"
 DIRECT_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_direct_json_v1"
 ON_DEMAND_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_on_demand_examples_v3"
 
@@ -479,10 +479,11 @@ Runtime-placeholder contract (an exact source-dependent API):
 - The followup_planning user template must contain exactly these runtime
   placeholders: {{task_goal}}, {{task_state}}, {{current_subgoal_key}},
   {{current_subgoal}}, {{verification_result}}, {{current_observation}},
-  {{current_subgoal_sequence}}, {{plan_progress}}, {{planning_mode}} and
-  {{expected_successor}}. The harness supplies progress including this attempt,
-  a strategy and a suggested next step. Respect counts and prerequisites.
-  Adapt to the live scene when the suggestion is stale or the plan incomplete.
+  {{current_subgoal_sequence}} and {{recent_failures}}. The planner infers remaining
+  work and selects the next action from the task rules, history and live scene.
+  recent_failures lists prior failed attempts in chronological order, including
+  the subgoal, attempt number, failure_id and description. Both histories exclude
+  the current attempt. Apply verification_result once when deciding what remains.
   A separate verifier has already returned description,
   status (completed, in_progress or failed) and failure_id in verification_result.
   Treat that verdict as final. Do not request visual verification or output any of
@@ -507,7 +508,7 @@ Runtime-placeholder contract (an exact source-dependent API):
   reached. When a supplied candidate first satisfies stop_when, retain that terminal
   observation if capacity remains and then close the policy. Existing saved sequence
   evidence alone is not a reason to return null while that policy remains open.
-  Runtime supplies shared continuation, recovery, STOP and grounding rules. Do not repeat these or the acceptance conditions.
+  Runtime supplies shared in_progress, STOP and grounding rules. Do not repeat these or the acceptance conditions.
   Specify task-specific evidence cues, target identity, how to advance from completed
   history, valid recovery options and when the task ends. Keep the user template
   focused on labeled inputs. When saving a keyframe with save_description true,

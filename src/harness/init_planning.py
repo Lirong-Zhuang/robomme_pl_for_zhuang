@@ -93,9 +93,7 @@ FOLLOWUP_PLACEHOLDERS = {
     "{current_subgoal_key}",
     "{current_subgoal}",
     "{verification_result}",
-    "{plan_progress}",
-    "{planning_mode}",
-    "{expected_successor}",
+    "{recent_failures}",
     "{current_observation}",
     "{current_subgoal_sequence}",
 }
@@ -391,9 +389,7 @@ def _runtime_user_sections(phase: str, *, uses_video: bool, uses_keyframes: bool
             "Executed subgoal\nKey: {current_subgoal_key}\nText: {current_subgoal}",
             "Final verification_result for this attempt\n{verification_result}",
             "Current subgoal sequence or known prefix\n{current_subgoal_sequence}",
-            "Progress including this verdict\n{plan_progress}",
-            "Planning mode\n{planning_mode}",
-            "Suggested next subgoal, subject to current evidence\n{expected_successor}",
+            "Recent failed attempts before this attempt, oldest first\n{recent_failures}",
         ))
         if uses_keyframes:
             sections.extend((

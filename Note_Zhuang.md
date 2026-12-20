@@ -23,6 +23,18 @@ The current workflow has three stages:
    request consumes the verified result, history and live scene. The harness
    validates the next selection and commits the transition once.
 
+### Agentic v1.3 development checklist
+
+The planner uses the task rules, existing plan, completed subgoals, live
+observations and current verdict to choose the next action. It also receives
+up to three prior failed attempts, oldest first. Both histories exclude the
+current verdict until the transition commits. The harness still checks
+physical prerequisites and validates the response format.
+
+The default run is `runs/evaluation/agentic_v1.3/test_v1.3`. Generate fresh
+`task_config.v2` files with the v50 Init prompt. See the
+[v1.3 checklist](docs/agentic_v1.3_plan.md) for evaluation and remaining work.
+
 ### Agentic v1.2 development plan
 
 See the [v1.2 development plan](docs/agentic_v1.2_plan.md) for the comparison
@@ -32,9 +44,8 @@ prompts, object identities and subgoal-specific constraints. The harness builds
 the independent verifier from the executed action's knowledge and those task
 semantics. Verification and planning still use the same model instance.
 
-The default run is `runs/evaluation/agentic_v1.2/test_v1.2.2`. Generate fresh
-`task_config.v2` files with the v49 Init prompt. The figure above
-predates the three-state verification rules.
+The v1.2.2 comparison used the v49 Init prompt. The figure above predates
+the three-state verification rules.
 
 ### Acceptance inherited from v1.1
 
@@ -62,12 +73,10 @@ initial plans. After the second placement, the follow-up planner selected the
 fifth pickup. TaskMemory appended the new step and both runs pressed the button
 after only three placements.
 
-The harness now projects the current verdict into progress before planning.
-The planner receives the stored cursor, verified counts when available, a
-planning mode and an advisory successor. A live target change is allowed.
-Explicit conflicts such as early stopping or another release with an empty
-hand trigger a planning correction using the same verification result.
-Only an accepted pair updates TaskMemory.
+In v1.2.1 the harness supplied verified counts, a planning mode and a
+suggested successor. Conflicts such as early stopping or another release
+with an empty hand triggered a planning correction. In v1.3 the planner
+decides when to stop and the empty-hand check remains in TaskMemory.
 
 ## Benchmark submodule synchronization
 
@@ -293,7 +302,7 @@ The bar reports only the task name, completed/total episodes, and percentage;
 separate status lines report init planning, in-task planning, execution, and
 verification transitions.
 Detailed evaluator output is redirected to
-`runs/evaluation/agentic_v1.2/server_logs/<run-name>_eval.log`. Each task/repeat
+`runs/evaluation/agentic_v1.3/server_logs/<run-name>_eval.log`. Each task/repeat
 stores the exact overall/wrist request images under `images/ep_<id>/`, annotated
 rollout videos under `videos/`, and one complete raw/parsed VLM trace per episode
 under `vlm_logs/`. Tasks that receive a pre-recorded demonstration additionally

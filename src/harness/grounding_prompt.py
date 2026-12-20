@@ -7,7 +7,6 @@ import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from .acceptance import acceptance_templates
 from .grounding.color_hints import RGB_PROTOTYPES
 from .task_memory import SubgoalResolver
 
@@ -109,50 +108,20 @@ def render_subgoal_arguments(resolver: SubgoalResolver, *, first_plan: bool) -> 
     return "\n".join(lines)
 
 
-def render_followup_output(
-    subgoals: list[dict[str, Any]],
-    contract_for: Callable[[str], Mapping[str, Any]],
-    *,
-    uses_keyframes: bool,
-) -> str:
+def render_followup_output(*, uses_keyframes: bool) -> str:
     lines = [
         "Use the supplied verification_result as final. Do not reassess or return the verdict.",
-        "History excludes this attempt. plan_progress already includes the verdict. Never count it twice. "
-        "current_step is one-based in the stored plan, which may be incomplete. Use verified cycles for quotas.",
-        "ADVANCE: prefer expected_successor. CONTINUE: retain the active step. RETRY: try the same goal "
-        "with corrected grounding. RECOVER: restore the lost prerequisite before resuming the unfinished cycle. "
-        "REPLAN: select a feasible next action from the live scene and outstanding goal.",
-        "The suggestion is advisory. Adapt the next subgoal, target and grounding to current evidence. "
-        "Never skip required cycles, repeat a completed release or stop early. "
-        "Use next_swing_side when set. An empty hand needs a new grasp before transfer.",
-        "If in_progress, keep the same key, text, arguments, target identity and repetition. "
-        "Never repeat an uncertain release.",
+        "task_state lists prior completions. recent_failures lists prior failed attempts, oldest first. "
+        "Both exclude this attempt. Apply the current verdict once. Only completed actions satisfy the goal.",
+        "Infer remaining work from the goal, task rules and verified history. The sequence may include "
+        "unexecuted steps. Choose the next subgoal and target using current evidence. "
+        "On failure, consider prior attempts and decide how to recover. Ground any grasp in the current image.",
+        "An empty hand cannot transfer or release an object. Never repeat an uncertain release.",
+        "If in_progress, keep the same key, text, arguments, target identity and repetition.",
         "Only when finished or unrecoverable, set next_subgoal_key and next_subgoal to STOP with arguments={}.",
-        "If a point is required, locate only the selected target at its current position.",
         'Use "ok", "ambiguous", and "not_required" only in grounding.status for the next action.',
     ]
     if uses_keyframes:
-        lines.append("Evaluate keyframe saving independently of status. If saving, include "
+        lines.append("Decide keyframe_save independently of status. If saving, include "
                      "keyframe_description following description_instruction. Otherwise use null.")
-    for subgoal in subgoals:
-        if contract_for(subgoal["action_name"])["mode"] == "vlm_points":
-            continue
-        template = subgoal["template"]
-        checks = subgoal.get("acceptance")
-        if "{" in template or (checks and any("{" in text for text in acceptance_templates(checks))):
-            continue
-        example = {
-            "next_subgoal_key": subgoal["subgoal_key"],
-            "next_subgoal": template,
-            "arguments": {},
-            "grounding": {"status": "not_required", "image_ref": None, "targets": {}},
-        }
-        if uses_keyframes:
-            example["keyframe_save"] = None
-            example["keyframe_description"] = None
-        lines.extend((
-            "Example only. Choose the next action from the verdict, task history and current scene.",
-            json.dumps(example, ensure_ascii=False, separators=(",", ":")),
-        ))
-        break
     return "\n".join(lines)

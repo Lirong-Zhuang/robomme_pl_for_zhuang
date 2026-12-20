@@ -3,7 +3,7 @@
 The VLM plans with stable ``subgoal_key`` values and ordinary-language subgoals.
 This module resolves trusted actions and acceptance criteria from the task config,
 keeps the complete internal ``task_state.json`` for execution and recovery, derives
-only completed subgoal texts for normal follow-up calls, and appends detailed events
+completed subgoals and recent failures for follow-up calls, and appends detailed events
 to ``task_events.jsonl`` for audit or recovery.
 
 The implementation assumes one writer per episode directory. It never executes an
@@ -32,9 +32,12 @@ from .acceptance import compose_acceptance
 from .acceptance import render_acceptance
 from .acceptance import validate_failure_id
 from .grounding import normalize_vlm_grounding
-from .planning_guidance import execution_context
 
 
+RECENT_FAILURE_LIMIT = 3
+_GRASP_ACTIONS = {"solve_pickup", "solve_pickup_bin", "grasp_and_lift_peg", "grasp_and_lift_peg_side"}
+_GRASP_LOST = {"empty_transfer", "missed_destination", "empty_grasp", "slip", "displacement"}
+_REQUIRES_GRASP = NON_REPEATABLE_RELEASE_ACTIONS | {"solve_swingonto_whenhold"}
 _FOLLOWUP_STATUSES = {"completed", "in_progress", "failed"}
 _SUBGOAL_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 _STOP_KEY = "STOP"
@@ -449,6 +452,27 @@ class TaskEventLog:
         return matches
 
 
+def execution_context(state: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Any]:
+    """Identity evidence for the verifier, without proposed or future steps."""
+    grasps = {s["subgoal_key"] for s in config["subgoals"] if s["action_name"] in _GRASP_ACTIONS}
+    steps = {step["instance_id"]: step for step in state["plan"]["sequence"]}
+    completed = reversed(state["progress"]["completed_subgoal_ids"])
+    pickup = next((steps[i] for i in completed if steps[i]["subgoal_key"] in grasps), None)
+    last = state["last_verification"]
+    previous = None
+    if last:
+        step = steps[last["subgoal_id"]]
+        previous = {"subgoal": step["subgoal"], "status": last["status"], "failure_id": last["failure_id"]}
+    return {
+        "current_arguments": state["current_subgoal"]["arguments"],
+        "previous_attempt": previous,
+        "last_completed_grasp": (
+            {k: pickup[k] for k in ("subgoal_key", "subgoal", "arguments")} if pickup else None
+        ),
+        "object_roles": config.get("object_roles", []),
+    }
+
+
 class TaskMemory:
     """High-level task state, event log, and subgoal-resolution API."""
 
@@ -726,6 +750,7 @@ class TaskMemory:
             "persistent_facts": _json_copy(dict(persistent_facts or {})),
             "last_action": None,
             "last_verification": None,
+            "recent_failures": [],
             "event_cursor": event["event_id"],
         }
         self.state_store.save(state)
@@ -894,6 +919,24 @@ class TaskMemory:
                     "in_progress status must retain the current subgoal and arguments"
                 )
 
+        # Only enforce the physical prerequisite. The planner chooses how to recover.
+        released = status == "completed" and current_resolved.action_name in NON_REPEATABLE_RELEASE_ACTIONS
+        if next_resolved and next_resolved.action_name in _REQUIRES_GRASP and (released or failure_id in _GRASP_LOST):
+            raise ValueError("No verified held object. Restore the grasp before a transfer or release.")
+
+        # Snapshot the attempt before a same-subgoal retry increments its number.
+        # This state is saved only with the accepted transition, never on a format retry.
+        if status == "failed":
+            failure = {
+                "instance_id": current["instance_id"],
+                "subgoal_key": current["subgoal_key"],
+                "subgoal": current["subgoal"],
+                "attempt": current["attempt"],
+                "failure_id": failure_id,
+                "description": description,
+            }
+            state["recent_failures"] = [*state.get("recent_failures", []), failure][-RECENT_FAILURE_LIMIT:]
+
         next_instance = self._transition_state(
             state=state,
             status=status,
@@ -948,6 +991,7 @@ class TaskMemory:
         inputs = {
             "task_goal": state["task_goal"],
             "task_state": self._completed_subgoal_history(state),
+            "recent_failures": _json_copy(state.get("recent_failures", [])),
             "current_subgoal_key": execution["subgoal_key"],
             "current_subgoal": execution["subgoal"],
             "execution_context": execution_context(state, self.task_config),

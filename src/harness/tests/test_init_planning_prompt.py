@@ -64,8 +64,9 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         self.assertIn("next_subgoal_key, next_subgoal, arguments, and grounding", first)
         self.assertIn("{current_subgoal_sequence}", followup)
         self.assertIn("{verification_result}", followup)
+        self.assertIn("{recent_failures}", followup)
         for key in ("plan_progress", "expected_successor", "planning_mode"):
-            self.assertIn("{" + key + "}", followup)
+            self.assertNotIn(key, followup)
         self.assertEqual(set(restored["vlm_prompts"]), {"first_planning", "followup_planning"})
         self.assertNotIn("{acceptance_criteria}", followup)
         for template in (first, followup):
@@ -85,27 +86,14 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "acceptance arrays empty"):
             prepare_generated_task_config(config, catalog, task_name="BinFill")
 
-    def test_binfill_followup_separates_verification_from_grounding(self) -> None:
-        resources = Path(__file__).resolve().parents[1] / "resources"
-        catalog = json.loads((resources / "action_candidates" / "action_catalog.json").read_text())
-        config = json.loads((resources / "task_config_examples" / "task_goal_only.json").read_text())
-        contracts = {action["name"]: action["perception"] for action in catalog["actions"]}
-        rendered = render_followup_output(config["subgoals"], contracts.__getitem__, uses_keyframes=False)
-
+    def test_followup_preserves_verdict_and_does_not_preselect_an_action(self) -> None:
+        rendered = render_followup_output(uses_keyframes=False)
         self.assertIn("Use the supplied verification_result as final", rendered)
         self.assertIn('Use "ok", "ambiguous", and "not_required" only in grounding.status', rendered)
-        example = json.loads(rendered.splitlines()[-1])
-        self.assertEqual(set(example), {"next_subgoal_key", "next_subgoal", "arguments", "grounding"})
-        self.assertEqual(example["next_subgoal_key"], "put_into_bin")
-        self.assertEqual(example["grounding"], {"status": "not_required", "image_ref": None, "targets": {}})
-
-    def test_followup_example_keeps_keyframe_field(self) -> None:
-        rendered = render_followup_output(
-            [{"subgoal_key": "press", "template": "press the first button", "action_name": "solve_button"}],
-            lambda _: {"mode": "none"},
-            uses_keyframes=True,
-        )
-        self.assertIsNone(json.loads(rendered.splitlines()[-1])["keyframe_save"])
+        self.assertIn("recent_failures", rendered)
+        self.assertNotIn("put_into_bin", rendered)
+        self.assertNotIn("keyframe_save", rendered)
+        self.assertIn("keyframe_save", render_followup_output(uses_keyframes=True))
 
     def test_runtime_replaces_old_points_and_only_lists_grasp_keys(self) -> None:
         resources = Path(__file__).resolve().parents[1] / "resources"

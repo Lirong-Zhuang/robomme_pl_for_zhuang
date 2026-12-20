@@ -52,9 +52,9 @@ DEPTH_SCALE=0.001
 # Change this value to 256, 512, 768, 1024, etc. before launching eval.
 GROUNDING_CAMERA_RESOLUTION="${GROUNDING_CAMERA_RESOLUTION:-768}"
 
-SAVE_DIR="${SAVE_DIR:-runs/evaluation/agentic_v1.2}"
+SAVE_DIR="${SAVE_DIR:-runs/evaluation/agentic_v1.3}"
 # Used exactly as written; no model-name suffix is added automatically.
-RUN_NAME="${RUN_NAME:-test_v1.2.6}"
+RUN_NAME="${RUN_NAME:-test_v1.3.1}"
 RESULT_DIR="$SAVE_DIR/$RUN_NAME"
 # true deletes this run directory; false resumes non-error episode records and
 # reuses an already generated task config.

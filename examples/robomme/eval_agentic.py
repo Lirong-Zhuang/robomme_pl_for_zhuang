@@ -60,9 +60,9 @@ from harness.init_planning import REQUIRED_FOLLOWUP_STATE_PHRASE
 from harness.init_planning import init_prompt_version
 from harness.init_planning import run_init_planning
 from harness.init_planning import validate_task_config
-from harness.planning_guidance import planning_guidance, validate_plan_choice
 from harness.prompts.verification import VERIFICATION_PROMPT
 from harness.prompts.verification import verification_sections
+from harness.task_memory import RECENT_FAILURE_LIMIT
 from harness.task_memory import SubgoalResolver
 from harness.task_memory import TaskMemory
 from harness.task_memory import followup_verification_parameters
@@ -221,8 +221,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--init-overall", type=int, choices=(0, 1), default=1)
     parser.add_argument("--init-wrist", type=int, choices=(0, 1), default=0)
     parser.add_argument("--planner-attempts", type=int, default=3)
-    parser.add_argument("--save-dir", type=Path, default=Path("runs/evaluation/agentic"))
-    parser.add_argument("--run-name", type=_safe_name, default="agentic.1")
+    parser.add_argument("--save-dir", type=Path, default=Path("runs/evaluation/agentic_v1.3"))
+    parser.add_argument("--run-name", type=_safe_name, default="test_v1.3")
     parser.add_argument(
         "--overwrite", action=argparse.BooleanOptionalAction, default=False
     )
@@ -471,7 +471,8 @@ def _append_vlm_developer_call(
             )
                if name in attempt},
             **first_call_config,
-            **attempt.get("guidance", {}),
+            **({"recent_failures": planner_inputs.get("recent_failures", [])}
+               if attempt.get("phase") == "followup_planning" else {}),
             "frames": {
                 "current_simulator_frame": simulator_frame,
                 "observation_ids": _observation_ids(attempt.get("image_inputs", planner_inputs)),
@@ -845,7 +846,7 @@ def _render_prompt_inputs(
         if field_name not in inputs:
             raise ValueError(f"planner input is missing {field_name!r}")
         if field_name in {"acceptance_criteria", "verification_result", "execution_context",
-                          "plan_progress", "expected_successor"}:
+                          "recent_failures"}:
             # Text from a model cannot introduce extra vision tokens.
             rendered[field_name] = json.dumps(
                 inputs[field_name], ensure_ascii=False, separators=(",", ":")
@@ -918,12 +919,7 @@ def _build_planner_messages(
                 + video_config["description_instruction"]
             )
     else:
-        # A fixed example of a release or button press can contradict recovery or an unfinished quota.
-        suggested_key = (inputs.get("expected_successor") or {}).get("subgoal_key")
-        system_prompt += "\n\n" + render_followup_output(
-            [step for step in task_config["subgoals"] if step["subgoal_key"] == suggested_key],
-            contracts.contract, uses_keyframes=bool(task_config.get("keyframes")),
-        )
+        system_prompt += "\n\n" + render_followup_output(uses_keyframes=bool(task_config.get("keyframes")))
     return (
         [
             {"role": "system", "content": system_prompt},
@@ -1305,11 +1301,11 @@ def _bin_transfer_verdict(gate: Mapping[str, Any]) -> dict[str, Any]:
         raise RuntimeError(f"Missing or invalid pre-release finger positions for bin transfer: {positions}")
     if gate["fully_closed"]:
         return {
-            "description": "Both fingers were fully closed before release. Regrasp the outstanding cube.",
+            "description": "Both fingers were fully closed before release.",
             "status": "failed", "failure_id": "empty_transfer",
         }
     return {
-        "description": "Bin transfer completed with a gap between the fingers before release. Count this placement.",
+        "description": "Bin transfer completed with a gap between the fingers before release.",
         "status": "completed", "failure_id": None,
     }
 
@@ -1326,7 +1322,6 @@ def _infer_followup(
     attempts: int,
     episode_deadline: float,
     native_step: int,
-    task_name: str,
     record_attempt: Any,
     commit: Any,
     finger_positions: Any = None,
@@ -1342,8 +1337,7 @@ def _infer_followup(
         gate = _gripper_gate(finger_positions)
         if gate["fully_closed"]:
             harness_verdict = {
-                "description": "Both fingers were fully closed after lifting. Retry the same pickup "
-                               "and locate its target again in the current observation.",
+                "description": "Both fingers were fully closed after lifting.",
                 "status": "failed", "failure_id": "empty_grasp",
             }
     elif execution["action_name"] == "solve_put_into_bin":
@@ -1357,8 +1351,6 @@ def _infer_followup(
         for phase in ("verification", "followup_planning")
     }
 
-    guidance: dict[str, Any] = {}
-
     def log_attempt(phase: str, item: dict[str, Any]) -> None:
         totals = timings[phase]
         totals["attempts"] += 1
@@ -1367,8 +1359,7 @@ def _infer_followup(
         evidence = inputs
         if phase == "followup_planning" and not memory.uses_keyframes:
             evidence = {"current_observation": planner_inputs["current_observation"]}
-        record_attempt({**item, **gate_log, "phase": phase, "image_inputs": evidence,
-                        "guidance": guidance if phase == "followup_planning" else {}})
+        record_attempt({**item, **gate_log, "phase": phase, "image_inputs": evidence})
 
     def verify(reply: dict[str, Any], _attempt: int) -> None:
         reply.update(memory.canonicalize_verification(reply, execution))
@@ -1389,14 +1380,7 @@ def _infer_followup(
             attempt_callback=lambda item: log_attempt("verification", item),
             episode_deadline=episode_deadline,
         )
-    guidance = planning_guidance(task_name, memory.load_state(), task_config, verdict)
-    retry_pickup = harness_verdict is not None and verdict["failure_id"] == "empty_grasp"
-    if retry_pickup:
-        # Even on repeated misses, keep the same semantic target, never its old point.
-        guidance.update(planning_mode="RETRY", expected_successor={
-            name: execution[name] for name in ("subgoal_key", "subgoal", "arguments")
-        })
-    planner_inputs = {**inputs, "verification_result": verdict, **guidance}
+    planner_inputs = {**inputs, "verification_result": verdict}
     if memory.information_sources == ("task_goal",) and "overall" in inputs["current_observation"]:
         # Leave verifier evidence intact. Keep wrist-only camera experiments usable.
         planner_inputs["current_observation"] = {
@@ -1413,16 +1397,6 @@ def _infer_followup(
         if verdict.keys() & reply.keys():
             raise ValueError("Return only the next plan. Omit description, status and failure_id.")
         combined = memory.canonicalize_planner_output({**reply, **verdict}, first_plan=False)
-        key = combined["next_subgoal_key"]
-        if retry_pickup and (key != execution["subgoal_key"] or combined["arguments"] != execution["arguments"]):
-            raise ValueError("Retry the same pickup key and arguments with fresh grounding.")
-        next_action = "STOP" if key == "STOP" else memory.resolver.resolve(
-            subgoal_key=key, subgoal=combined["next_subgoal"], arguments=combined["arguments"],
-        ).action_name
-        if harness_verdict is not None and verdict["failure_id"] == "empty_transfer" and next_action != "solve_pickup":
-            raise ValueError("Restore the grasp with a newly grounded pickup before continuing.")
-        validate_plan_choice(task_name, guidance, verdict, execution["action_name"], next_action,
-                             {"subgoal": combined["next_subgoal"], "arguments": combined["arguments"]})
         if combined.get("keyframe_save") is not None:
             description = reply.get("keyframe_description")
             if not isinstance(description, str) or not description.strip():
@@ -1438,7 +1412,7 @@ def _infer_followup(
     )
     return {
         "view_counts": counts,
-        **guidance,
+        "recent_failures": planner_inputs["recent_failures"],
         "output": decision,
         "verification": {
             "output": verdict, "raw_response": verification_raw, **timings["verification"],
@@ -2289,7 +2263,7 @@ def run_episode(
                 client=client, memory=memory, task_config=task_config, inputs=follow_inputs,
                 run_dir=run_dir, contracts=contracts, point_coordinate_space=args.vlm_point_coordinate_space,
                 attempts=args.planner_attempts, episode_deadline=episode_deadline, native_step=native_step,
-                task_name=task, record_attempt=record_followup_attempt, commit=commit_followup,
+                record_attempt=record_followup_attempt, commit=commit_followup,
                 finger_positions=current_obs.get("gripper_state_list"),
                 pre_release_finger_positions=action_result.info.get("pre_release_finger_positions_m"),
             )
@@ -2475,7 +2449,8 @@ def main() -> None:
     f2g_health = F2GClient(base_url=args.f2g_url).health()
     example_mode = args.task_config_example_mode if args.use_task_config_examples else "disabled"
     requested_config = {
-        "agentic_version": "v1.2",
+        "agentic_version": "v1.3",
+        "recent_failure_limit": RECENT_FAILURE_LIMIT,
         "pickup_gripper_gate": {"closed_threshold_m": DEFAULT_GRIPPER_ENDPOINT_BUFFER},
         "bin_transfer_gripper_gate": {
             "sample_phase": "before_release", "closed_threshold_m": DEFAULT_GRIPPER_ENDPOINT_BUFFER,
@@ -2684,6 +2659,7 @@ def main() -> None:
         "created_at": datetime.now(timezone.utc).isoformat(),
         "framework": "agentic_opencv_f2g_oracle_actions",
         "agentic_version": requested_config["agentic_version"],
+        "recent_failure_limit": requested_config["recent_failure_limit"],
         "pickup_gripper_gate": requested_config["pickup_gripper_gate"],
         "bin_transfer_gripper_gate": requested_config["bin_transfer_gripper_gate"],
         "binfill_segmentation": requested_config["binfill_segmentation"],

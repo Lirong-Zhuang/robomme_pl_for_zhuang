@@ -116,9 +116,7 @@ _FOLLOWUP_PLANNING_PLACEHOLDERS = {
     "{current_subgoal_key}",
     "{current_subgoal}",
     "{verification_result}",
-    "{plan_progress}",
-    "{planning_mode}",
-    "{expected_successor}",
+    "{recent_failures}",
     "{current_observation}",
     "{current_subgoal_sequence}",
 }
