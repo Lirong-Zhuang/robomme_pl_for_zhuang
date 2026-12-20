@@ -146,8 +146,8 @@ SWING_XTIMES_DESCRIPTION = TaskDescription(
     summary=(
         "The SwingXtimes task. The robot must pick up a specified colored cube, "
         "transport it back and forth between two distinct targets (right-side and "
-        "left-side) for a specified number of repetitions, and then press a button "
-        "to stop."
+        "left-side) for a specified number of right-to-left swing cycles, and then "
+        "press a button to stop."
     ),
     task_goal_examples=(
         (

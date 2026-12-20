@@ -138,6 +138,32 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
             self.assertIn('- pickup_peg: ["grasp_reference"]', prompt)
             self.assertIn("- place_cube_on_target: []", prompt)
 
+    def test_cycle_ordinals_apply_to_each_step_and_leave_one_time_steps_unchanged(self) -> None:
+        messages, _ = build_init_planning_messages(task_name="SwingXtimes", output_path=Path("unused.json"))
+        self.assertIn("for the {ordinal} time", messages[0]["content"])
+        self.assertIn("All steps in a cycle share the same ordinal", messages[0]["content"])
+        config = {"schema_version": "task_config.v2", "subgoals": [
+            {"subgoal_key": f"move_{side}", "action_name": "solve_swingonto_whenhold",
+             "template": f"move to the {side} target for the {{ordinal}} time",
+             "acceptance": {"success_conditions": [], "failure_cases": []}}
+            for side in ("right", "left")
+        ]}
+        config["subgoals"].append({
+            "subgoal_key": "release", "action_name": "solve_putdown", "template": "put down the cube",
+            "acceptance": {"success_conditions": [], "failure_cases": []},
+        })
+        resolver = SubgoalResolver(config, {"solve_swingonto_whenhold", "solve_putdown"})
+        first = render_subgoal_arguments(resolver, first_plan=True)
+        for side in ("right", "left"):
+            key = f"move_{side}"
+            self.assertIn(f'- {key}: ["ordinal"]', first)
+            for ordinal in ("first", "second", "third"):
+                step = resolver.resolve_from_key(subgoal_key=key, arguments={"ordinal": ordinal})
+                self.assertEqual(step.subgoal, f"move to the {side} target for the {ordinal} time")
+        self.assertIn("- release: []", first)
+        with self.assertRaisesRegex(ValueError, "unexpected arguments"):
+            resolver.resolve_from_key(subgoal_key="release", arguments={"ordinal": "third"})
+
     def test_buttonunmaskswap_example_uses_fixed_button_subgoals(self) -> None:
         resources = (
             Path(__file__).resolve().parents[1] / "resources"
@@ -465,6 +491,8 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         first_result, first_reminder = requests[1][-1]["content"].split("\n", 1)[1].split("\n\n", 1)
         self.assertEqual(set(json.loads(first_result)), {"video_list", "keyframe_single"})
         self.assertIn("Check each destination", first_reminder)
+        self.assertIn("{ordinal}", first_reminder)
+        self.assertIn("arguments.ordinal", first_reminder)
         second_result = requests[2][-1]["content"].split("\n", 1)[1].split("\n\n", 1)[0]
         self.assertEqual(set(json.loads(second_result)), {"task_goal_only"})
 
@@ -486,19 +514,34 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         )
         self.assertEqual(result, fixture)
 
-    def test_wrong_known_task_actions_are_rejected_before_episode(self) -> None:
+    def test_init_selects_from_full_catalog_across_tasks(self) -> None:
+        from harness import init_planning
+
+        catalog = json.loads(init_planning.ACTION_CATALOG_PATH.read_text(encoding="utf-8"))
+        for task in ("BinFill", "PickXtimes", "SwingXtimes", "PickHighlight", "ButtonUnmask", "ButtonUnmaskSwap"):
+            with self.subTest(task=task):
+                messages, supplied = build_init_planning_messages(task_name=task, output_path=Path("unused.json"))
+                system, user = (message["content"] for message in messages)
+                self.assertEqual(supplied, catalog)
+                self.assertIn(json.dumps(catalog, ensure_ascii=False, indent=2), user)
+                self.assertNotIn("Executable actions for the current simulator task", user)
+                self.assertIn("Select actions from the action catalog", system)
+                self.assertIn("current task description", system)
+
+    def test_action_validation_uses_catalog_membership_independent_of_task(self) -> None:
         from harness import init_planning
 
         resources = init_planning.EXAMPLE_SELECTION_INDEX_PATH.parent
-        binfill = json.loads((resources / "task_goal_only.json").read_text(encoding="utf-8"))
+        config = json.loads((resources / "task_goal_only.json").read_text(encoding="utf-8"))
         catalog = json.loads(init_planning.ACTION_CATALOG_PATH.read_text(encoding="utf-8"))
-        with self.assertRaisesRegex(ValueError, r"PickXtimes.*solve_put_into_bin.*solve_putonto_target"):
-            prepare_generated_task_config(binfill, catalog, task_name="PickXtimes")
-        place = json.dumps(binfill).replace("solve_put_into_bin", "solve_putonto_target")
-        self.assertEqual(prepare_generated_task_config(json.loads(place), catalog, task_name="PickXtimes")
-                         ["subgoals"][1]["action_name"], "solve_putonto_target")
-        with self.assertRaisesRegex(ValueError, r"SwingXtimes.*solve_putonto_target.*solve_putdown"):
-            prepare_generated_task_config(json.loads(place), catalog, task_name="SwingXtimes")
+        # Reuse a structurally valid mapping outside the old task-specific sets.
+        for task in ("PickXtimes", "SwingXtimes"):
+            with self.subTest(task=task):
+                result = prepare_generated_task_config(config, catalog, task_name=task)
+                self.assertEqual(result["subgoals"], config["subgoals"])
+        config["subgoals"][0]["action_name"] = "unknown_action"
+        with self.assertRaisesRegex(ValueError, "untrusted action 'unknown_action'"):
+            prepare_generated_task_config(config, catalog, task_name="PickXtimes")
 
     def test_preflight_repairs_invalid_templates_and_rejects_invalid_runtime_settings(self) -> None:
         from harness import init_planning

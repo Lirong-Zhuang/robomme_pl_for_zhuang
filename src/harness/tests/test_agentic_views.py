@@ -289,6 +289,10 @@ def test_initial_plan_keeps_only_required_views(evaluator, tmp_path, path):
         point_coordinate_space="pixel", contracts=ev.GroundingContractRegistry.from_catalog(ev.ACTION_CATALOG_PATH),
         resolver=memory.resolver,
     )
+    system = messages[0]["content"]
+    assert 'cycle by cycle ("first", "second", "third", ...)' in system
+    assert "including the final one" in system
+    assert "Otherwise count internally" in system
     policy = json.JSONDecoder().raw_decode(messages[1]["content"].split("Planning policy from Init\n")[1])[0]
     assert policy == {k: config["planning"][k] for k in ("ordering_rules", "stop_condition")}
     expected = [2] if memory.information_sources == ("task_goal",) else [0, 100, 2, 102]
@@ -341,6 +345,7 @@ def test_followup_renders_each_source_once(evaluator, tmp_path, path):
     )
     system, user = (message["content"] for message in messages)
     assert "Use the supplied verification_result as final" in system
+    assert "Build subgoal_sequence cycle by cycle" not in system
     assert "keep the same active ID" in system
     assert "next_subgoal_id" in system and "next_subgoal_id" in user
     policy = json.JSONDecoder().raw_decode(user.split("Planning policy from Init\n")[1])[0]
@@ -487,7 +492,7 @@ def test_resume_requires_same_acceptance_library(evaluator, tmp_path, monkeypatc
     path = tmp_path / "test" / "same"
     for filename in ("run_config.json", "summary.json"):
         record = json.loads((path / filename).read_text())
-        assert record["agentic_version"] == "v1.3.2"
+        assert record["agentic_version"] == "v1.3.5"
         assert record["recent_failure_limit"] == 3
         assert record["pickup_gripper_gate"]["closed_threshold_m"] == 0.002
         assert record["bin_transfer_gripper_gate"] == {"sample_phase": "before_release", "closed_threshold_m": .002}

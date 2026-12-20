@@ -32,8 +32,10 @@ completion order, the last executed ID and up to three prior failures. All
 response retries see the same preview. A validated choice commits the change
 once. The planner selects an open ID, adds a step with `NEW`, or returns `STOP`.
 
-The default run is `runs/evaluation/agentic_v1.3/test_v1.3.2`. Generate fresh
-`task_config.v2` files with the v51 Init prompt. See the
+The default run is `runs/evaluation/agentic_v1.3/test_v1.3.5`. Generate fresh
+`task_config.v2` files with the v53 Init prompt. For repeated operations, Init
+requests a shared ordinal for all steps within each cycle. First Planning checks
+that the final cycle is complete before adding finishing steps. See the
 [v1.3 checklist](docs/agentic_v1.3_plan.md) for evaluation and remaining work.
 
 ### Agentic v1.2 development plan

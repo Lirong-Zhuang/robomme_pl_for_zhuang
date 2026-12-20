@@ -43,16 +43,6 @@ EXAMPLE_FILENAMES = {
     "keyframe_sequence": "task_goal_plus_keyframes.json",
 }
 EXAMPLE_MODES = ("on_demand", "embedded")
-# These stock tasks have audited simulator targets and action adapters. This is
-# an execution capability check, separate from the model's exemplar choice.
-TASK_ACTIONS = {
-    "binfill": {"solve_pickup", "solve_put_into_bin", "solve_button"},
-    "pickxtimes": {"solve_pickup", "solve_putonto_target", "solve_button"},
-    "swingxtimes": {"solve_pickup", "solve_swingonto_whenhold", "solve_putdown", "solve_button"},
-    "pickhighlight": {"solve_pickup", "solve_putdown", "solve_button"},
-    "buttonunmask": {"solve_button", "solve_pickup_bin", "solve_putdown"},
-    "buttonunmaskswap": {"solve_button", "solve_pickup_bin", "solve_putdown"},
-}
 MULTI_KEYFRAME_EXAMPLE_PATH = EXAMPLES_INDEX_PATH.parent / "task_goal_plus_keyframes.json"
 COMMON_EXAMPLE_PATHS = tuple(
     EXAMPLES_INDEX_PATH.parent / filename
@@ -203,14 +193,9 @@ def build_init_planning_messages(
                 )
             )
     messages[1]["content"] += "\n".join(resources)
-    if allowed := TASK_ACTIONS.get(task_name.casefold()):
-        messages[1]["content"] += (
-            "\n\nExecutable actions for the current simulator task: "
-            + ", ".join(sorted(allowed)) + ". Use only those actions in the task config."
-        )
     if task_name.casefold() == "binfill":
         messages[1]["content"] += (
-            " Leave both solve_put_into_bin acceptance arrays empty. The action library owns bin entry."
+            "\n\nLeave both solve_put_into_bin acceptance arrays empty. The action library owns bin entry."
         )
     evidence_constraint = keyframe_evidence_constraint(task_name)
     if on_demand:
@@ -303,7 +288,9 @@ def run_init_planning(
                 + "\n\nApply the evidence pattern to the current task. Rebuild its actions, subgoals, "
                 "acceptance criteria, order, stop condition, and both planning system prompts from "
                 "the current task materials. Check each destination and whether the action should "
-                "hold or release the object. Do not copy the example config or its task-specific prompts.",
+                "hold or release the object. Do not copy the example config or its task-specific prompts. "
+                "If the goal repeats a cycle, check every step in that cycle for the {ordinal} "
+                "placeholder and show the same arguments.ordinal across all steps of one cycle.",
             },
         ]
 
@@ -429,13 +416,6 @@ def validate_task_config(
     subgoal_keys = set(resolver.keys)
     subgoals = config.get("subgoals")
     selected_action_names = {item["action_name"] for item in subgoals}
-    if task_name and (allowed := TASK_ACTIONS.get(task_name.casefold())) is not None:
-        incompatible = selected_action_names - allowed
-        if incompatible:
-            raise ValueError(
-                f"{task_name} action mappings are incompatible: {sorted(incompatible)}; "
-                f"use only {sorted(allowed)}"
-            )
     if task_name and task_name.casefold() == "binfill":
         # BinFill has one bin. Its only extra requirements are cube identity
         # at pickup and completed color counts at the final button.

@@ -21,7 +21,7 @@ from .task_description import get_task_description
 
 
 TASK_CONFIG_SCHEMA_VERSION = "task_config.v2"
-INIT_PROMPT_VERSION = "minimal_task_config_v51_instance_memory"
+INIT_PROMPT_VERSION = "minimal_task_config_v53_cycle_ordinals"
 DIRECT_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_direct_json_v1"
 ON_DEMAND_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_on_demand_examples_v3"
 
@@ -254,6 +254,14 @@ task_goal and you have no episode observation. Never pretend that you do.
 
 {resource_instructions}
 
+Action selection during Init:
+- Infer each required effect from the current task description, representative
+  goals and object roles. Select actions from the action catalog by matching
+  their documented effects, required inputs and perception needs to this task.
+- Skip actions marked incomplete. Use any config examples only for structure
+  and evidence flow. Independently check every action mapping against the
+  current task and catalog before returning the config.
+
 Meaning of verification parameters:
 - k includes the final current_observation and up to k - 1 earlier process
   timepoints in recent_observations. The pre-action baseline is outside k.
@@ -443,11 +451,17 @@ Runtime-placeholder contract (an exact source-dependent API):
   task-specific subgoals, actions, arguments, ordering, acceptance criteria, object
   roles, keyframe events, notes, or prompt wording into the current task. Derive
   every task-specific field from the current task inputs.
-- Every step inside an explicit repetition must use "for the {{ordinal}} time"
-  in its template and arguments.ordinal in both planning prompts. Share one ordinal
-  per iteration; omit cycle ordinals from one-time steps. For repeated transfers and swings distinguish each repeated placement and each side by cycle. Use object ordinals only
-  for distinct objects. Keep subgoal keys fixed. Render iteration two to check that
-  every repeated step carries "second".
+- For an explicitly repeated operation, identify the ordered steps that make
+  up ONE complete cycle. State this unit in planning.ordering_rules. Keep
+  one-time setup and finishing steps outside the repeated unit.
+- Give EVERY step in that unit, including its last step, a template ending in
+  "for the {{ordinal}} time". Show the matching arguments.ordinal in first_planning
+  examples and preserve it in both planning prompts. Keep subgoal keys stable.
+  Distinguish cycle ordinals from object identities and target selectors.
+- Instruct first_planning to build the sequence one complete cycle at a time
+  using "first", "second", "third" and later ordinals up to the requested count.
+  All steps in a cycle share the same ordinal. Check that the last cycle has
+  every step before appending any one-time finishing steps.
 - In both planning system prompts, require every subgoal_key to be copied exactly
   from the listed key set. Give semantic subgoal_sequence examples only in
   first_planning. Follow-up selects existing instances by ID. Only a NEW step

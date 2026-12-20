@@ -107,6 +107,17 @@ def render_subgoal_arguments(resolver: SubgoalResolver, *, first_plan: bool) -> 
         lines.append("Only NEW needs arguments. Existing IDs retain their stored arguments.")
     for key in resolver.keys:
         lines.append(f"- {key}: {json.dumps(resolver.argument_names(key))}")
+    if first_plan:
+        lines.extend([
+            "",
+            "When the goal explicitly repeats an operation, identify one complete ordered cycle.",
+            'Build subgoal_sequence cycle by cycle ("first", "second", "third", ...), up to the requested count.',
+            "Give every step in the same cycle the same ordinal. Advance it only after the last step.",
+            "Use arguments.ordinal for cycle numbers only where the template declares a cycle ordinal. "
+            "Otherwise count internally. Preserve object and target identities and use only the listed fields.",
+            "Before adding finishing steps, check that each requested cycle, including the final one, "
+            "contains the full ordered set of steps. Keep one-time steps outside the cycles.",
+        ])
     return "\n".join(lines)
 
 

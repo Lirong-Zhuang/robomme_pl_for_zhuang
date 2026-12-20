@@ -221,7 +221,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--init-wrist", type=int, choices=(0, 1), default=0)
     parser.add_argument("--planner-attempts", type=int, default=3)
     parser.add_argument("--save-dir", type=Path, default=Path("runs/evaluation/agentic_v1.3"))
-    parser.add_argument("--run-name", type=_safe_name, default="test_v1.3.2")
+    parser.add_argument("--run-name", type=_safe_name, default="test_v1.3.5")
     parser.add_argument(
         "--overwrite", action=argparse.BooleanOptionalAction, default=False
     )
@@ -2459,7 +2459,7 @@ def main() -> None:
     f2g_health = F2GClient(base_url=args.f2g_url).health()
     example_mode = args.task_config_example_mode if args.use_task_config_examples else "disabled"
     requested_config = {
-        "agentic_version": "v1.3.2",
+        "agentic_version": "v1.3.5",
         "recent_failure_limit": RECENT_FAILURE_LIMIT,
         "pickup_gripper_gate": {"closed_threshold_m": DEFAULT_GRIPPER_ENDPOINT_BUFFER},
         "bin_transfer_gripper_gate": {
