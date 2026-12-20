@@ -68,6 +68,8 @@ from harness.task_memory import TaskMemory
 from harness.task_memory import followup_verification_parameters
 from harness.vlm_client import AgenticVLMClient
 from harness.vlm_client import VLMJSONResponseError
+from mme_vla_suite.reporter_gripper_tool import DEFAULT_GRIPPER_ENDPOINT_BUFFER
+from mme_vla_suite.reporter_gripper_tool import DEFAULT_GRIPPER_OPEN_POSITION
 from oracle_plus.action_runtime import OraclePlusPlannerRuntime
 from robomme import robomme_env
 from robomme.env_record_wrapper import BenchmarkEnvBuilder
@@ -463,7 +465,9 @@ def _append_vlm_developer_call(
     calls.append(
         {
             "phase": attempt.get("phase", "planning"),
-            **{name: attempt[name] for name in ("decision_index", "vlm_latency_ms", "request_to_json_ms")
+            **{name: attempt[name] for name in (
+                "decision_index", "vlm_latency_ms", "request_to_json_ms", "gripper_gate", "gate_verdict",
+            )
                if name in attempt},
             **first_call_config,
             **attempt.get("guidance", {}),
@@ -1270,6 +1274,45 @@ def _infer_and_commit(
     raise AssertionError("planner retry loop exited unexpectedly")
 
 
+def _gripper_gate(finger_positions: Any) -> dict[str, Any]:
+    """Measure closure for two fingers. Unknown readings must not imply a grasp."""
+    gate = {
+        "finger_positions_m": None,
+        "closed_threshold_m": DEFAULT_GRIPPER_ENDPOINT_BUFFER,
+        "fully_closed": None,
+    }
+    if finger_positions is None:
+        return gate
+    try:
+        positions = _to_vector(finger_positions)
+    except (TypeError, ValueError, OverflowError):
+        return gate
+    if positions.size != 2 or not np.isfinite(positions).all():
+        return gate
+    gate["finger_positions_m"] = positions.tolist()
+    gate["fully_closed"] = bool(np.all(np.abs(positions) <= DEFAULT_GRIPPER_ENDPOINT_BUFFER))
+    return gate
+
+
+def _bin_transfer_verdict(gate: Mapping[str, Any]) -> dict[str, Any]:
+    """Only called after a non-terminal transfer has finished normally."""
+    positions = gate["finger_positions_m"]
+    # Compare in the same precision as _gripper_gate, including at the endpoints.
+    lower = np.float32(-DEFAULT_GRIPPER_ENDPOINT_BUFFER)
+    upper = np.float32(DEFAULT_GRIPPER_OPEN_POSITION + DEFAULT_GRIPPER_ENDPOINT_BUFFER)
+    if positions is None or any(not lower <= p <= upper for p in positions):
+        raise RuntimeError(f"Missing or invalid pre-release finger positions for bin transfer: {positions}")
+    if gate["fully_closed"]:
+        return {
+            "description": "Both fingers were fully closed before release. Regrasp the outstanding cube.",
+            "status": "failed", "failure_id": "empty_transfer",
+        }
+    return {
+        "description": "Bin transfer completed with a gap between the fingers before release. Count this placement.",
+        "status": "completed", "failure_id": None,
+    }
+
+
 def _infer_followup(
     *,
     client: AgenticVLMClient,
@@ -1285,13 +1328,28 @@ def _infer_followup(
     task_name: str,
     record_attempt: Any,
     commit: Any,
+    finger_positions: Any = None,
+    pre_release_finger_positions: Any = None,
 ) -> dict[str, Any]:
-    """Two independent requests share the same frozen observations and episode deadline."""
+    """Verify the action before planning on the same frozen observation."""
     execution = memory.current_execution()
     if execution is None:
         raise RuntimeError("cannot verify after STOP")
-    messages, images = _build_verification_messages(task_config, inputs, run_dir)
-    counts = _check_followup_images(images, inputs, native_step)
+    gate = None
+    harness_verdict = None
+    if execution["action_name"] == "solve_pickup":
+        gate = _gripper_gate(finger_positions)
+        if gate["fully_closed"]:
+            harness_verdict = {
+                "description": "Both fingers were fully closed after lifting. Retry the same pickup "
+                               "and locate its target again in the current observation.",
+                "status": "failed", "failure_id": "empty_grasp",
+            }
+    elif execution["action_name"] == "solve_put_into_bin":
+        gate = _gripper_gate(pre_release_finger_positions)
+        gate["sample_phase"] = "before_release"
+        harness_verdict = _bin_transfer_verdict(gate)
+    gate_log = {"gripper_gate": gate} if gate is not None else {}
 
     timings = {
         phase: {"attempts": 0, "vlm_latency_ms": 0.0, "request_to_json_ms": 0.0}
@@ -1308,19 +1366,35 @@ def _infer_followup(
         evidence = inputs
         if phase == "followup_planning" and not memory.uses_keyframes:
             evidence = {"current_observation": planner_inputs["current_observation"]}
-        record_attempt({**item, "phase": phase, "image_inputs": evidence,
+        record_attempt({**item, **gate_log, "phase": phase, "image_inputs": evidence,
                         "guidance": guidance if phase == "followup_planning" else {}})
 
     def verify(reply: dict[str, Any], _attempt: int) -> None:
         reply.update(memory.canonicalize_verification(reply, execution))
 
-    verdict, verification_raw, _, _ = _infer_and_commit(
-        client=client, messages=messages, images=images, attempts=attempts,
-        planning_phase="verification", validate_and_commit=verify,
-        attempt_callback=lambda item: log_attempt("verification", item),
-        episode_deadline=episode_deadline,
-    )
+    if harness_verdict is not None:
+        verdict = memory.canonicalize_verification(harness_verdict, execution)
+        gate_log["gate_verdict"] = verdict
+        verification_raw = None
+        # No verifier request or attached images. The planner still needs the fresh frame.
+        counts = {f"{part}_{view}": 0 for view in ("overall", "wrist")
+                  for part in ("init", "sliding", "current", "k")}
+    else:
+        messages, images = _build_verification_messages(task_config, inputs, run_dir)
+        counts = _check_followup_images(images, inputs, native_step)
+        verdict, verification_raw, _, _ = _infer_and_commit(
+            client=client, messages=messages, images=images, attempts=attempts,
+            planning_phase="verification", validate_and_commit=verify,
+            attempt_callback=lambda item: log_attempt("verification", item),
+            episode_deadline=episode_deadline,
+        )
     guidance = planning_guidance(task_name, memory.load_state(), task_config, verdict)
+    retry_pickup = harness_verdict is not None and verdict["failure_id"] == "empty_grasp"
+    if retry_pickup:
+        # Even on repeated misses, keep the same semantic target, never its old point.
+        guidance.update(planning_mode="RETRY", expected_successor={
+            name: execution[name] for name in ("subgoal_key", "subgoal", "arguments")
+        })
     planner_inputs = {**inputs, "verification_result": verdict, **guidance}
     if memory.information_sources == ("task_goal",) and "overall" in inputs["current_observation"]:
         # Leave verifier evidence intact. Keep wrist-only camera experiments usable.
@@ -1339,9 +1413,13 @@ def _infer_followup(
             raise ValueError("Return only the next plan. Omit description, status and failure_id.")
         combined = memory.canonicalize_planner_output({**reply, **verdict}, first_plan=False)
         key = combined["next_subgoal_key"]
+        if retry_pickup and (key != execution["subgoal_key"] or combined["arguments"] != execution["arguments"]):
+            raise ValueError("Retry the same pickup key and arguments with fresh grounding.")
         next_action = "STOP" if key == "STOP" else memory.resolver.resolve(
             subgoal_key=key, subgoal=combined["next_subgoal"], arguments=combined["arguments"],
         ).action_name
+        if harness_verdict is not None and verdict["failure_id"] == "empty_transfer" and next_action != "solve_pickup":
+            raise ValueError("Restore the grasp with a newly grounded pickup before continuing.")
         validate_plan_choice(task_name, guidance, verdict, execution["action_name"], next_action,
                              {"subgoal": combined["next_subgoal"], "arguments": combined["arguments"]})
         if combined.get("keyframe_save") is not None:
@@ -1361,7 +1439,10 @@ def _infer_followup(
         "view_counts": counts,
         **guidance,
         "output": decision,
-        "verification": {"output": verdict, "raw_response": verification_raw, **timings["verification"]},
+        "verification": {
+            "output": verdict, "raw_response": verification_raw, **timings["verification"],
+            "source": "gripper_gate" if harness_verdict is not None else "vlm", **gate_log,
+        },
         "planning": {"output": plan_output, **timings["followup_planning"]},
         "raw_response": raw,
         "vlm_latency_ms": sum(t["vlm_latency_ms"] for t in timings.values()),
@@ -2202,6 +2283,8 @@ def run_episode(
                 run_dir=run_dir, contracts=contracts, point_coordinate_space=args.vlm_point_coordinate_space,
                 attempts=args.planner_attempts, episode_deadline=episode_deadline, native_step=native_step,
                 task_name=task, record_attempt=record_followup_attempt, commit=commit_followup,
+                finger_positions=current_obs.get("gripper_state_list"),
+                pre_release_finger_positions=action_result.info.get("pre_release_finger_positions_m"),
             )
             record.setdefault("view_counts", []).append({
                 "call": decision_index, "action_steps": native_step, **followup.pop("view_counts"),
@@ -2386,6 +2469,10 @@ def main() -> None:
     example_mode = args.task_config_example_mode if args.use_task_config_examples else "disabled"
     requested_config = {
         "agentic_version": "v1.2",
+        "pickup_gripper_gate": {"closed_threshold_m": DEFAULT_GRIPPER_ENDPOINT_BUFFER},
+        "bin_transfer_gripper_gate": {
+            "sample_phase": "before_release", "closed_threshold_m": DEFAULT_GRIPPER_ENDPOINT_BUFFER,
+        },
         "acceptance_knowledge_sha256": knowledge_sha256(),
         "tasks": tasks,
         "episode_ids": episode_ids,
@@ -2587,6 +2674,8 @@ def main() -> None:
         "created_at": datetime.now(timezone.utc).isoformat(),
         "framework": "agentic_opencv_f2g_oracle_actions",
         "agentic_version": requested_config["agentic_version"],
+        "pickup_gripper_gate": requested_config["pickup_gripper_gate"],
+        "bin_transfer_gripper_gate": requested_config["bin_transfer_gripper_gate"],
         "acceptance_knowledge_sha256": requested_config["acceptance_knowledge_sha256"],
         "tasks": tasks,
         "episode_ids": episode_ids,

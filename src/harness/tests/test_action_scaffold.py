@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from harness.actions.executor import ActionExecutor
@@ -124,6 +125,38 @@ def test_bin_position_reads_board_with_hole_from_environment() -> None:
     env = type("Wrapper", (), {"unwrapped": base})()
 
     assert bin_position(env) == pytest.approx([0.1, 0.2, 0.3])
+
+
+def test_bin_release_samples_after_motion_before_open_and_never_reuses_reading(monkeypatch):
+    monkeypatch.setattr("harness.actions.pick_place._record_waypoint", Mock())
+    env, planner = SimpleNamespace(unwrapped=SimpleNamespace(agent=Mock(), board_with_hole=Mock())), Mock()
+    env.unwrapped.board_with_hole.pose.p = [[0.1, 0.2, 0.3]]
+    env.unwrapped.agent.tcp.pose.q.tolist.return_value = [[1, 0, 0, 0]]
+    joints = np.full((1, 9), 0.02)
+    env.unwrapped.agent.robot.qpos = joints
+    before_open = [0.0, 0.0]
+
+    def move(goal):
+        if goal.p[0] == pytest.approx(0.1):
+            joints[0, 7:9] = before_open
+
+    def open_gripper():
+        joints[0, 7:9] = 0.04
+
+    planner.move_to_pose_with_screw.side_effect = move
+    planner.open_gripper.side_effect = open_gripper
+
+    def execute(solve):
+        solve()
+        return SimpleNamespace(status="ongoing", stopped=False, simulator_frame_count=17, info={"frame": 17})
+
+    executor = ActionExecutor(SimpleNamespace(env=env, planner=planner, execute=execute), build_action_registry())
+    first = executor.execute(ActionRequest("solve_put_into_bin"))
+    assert joints[0, 7:9].tolist() == [0.04, 0.04]
+    before_open[:] = [0.018, 0.019]
+    second = executor.execute(ActionRequest("solve_put_into_bin"))
+    assert first.info == {"frame": 17, "pre_release_finger_positions_m": [0.0, 0.0]}
+    assert second.info["pre_release_finger_positions_m"] == [0.018, 0.019]
 
 
 def test_button_position_matches_oracle_plus_task_specific_preference() -> None:

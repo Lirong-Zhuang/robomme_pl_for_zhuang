@@ -38,6 +38,12 @@ class ActionExecutor:
         # partially move the robot.
         request = bind_environment_geometry(self.runtime.env, request)
         kwargs = action.bind(request)
+        release_info: dict[str, Any] = {}
+        if request.action_name == "solve_put_into_bin":
+            def record_release(positions: list[float]) -> None:
+                release_info["pre_release_finger_positions_m"] = positions
+
+            kwargs["before_release"] = record_release
 
         def solve() -> Any:
             return action.solve(
@@ -55,5 +61,5 @@ class ActionExecutor:
             status=execution.status,
             stopped=execution.stopped,
             simulator_frame_count=execution.simulator_frame_count,
-            info=execution.info,
+            info={**execution.info, **release_info} if release_info else execution.info,
         )

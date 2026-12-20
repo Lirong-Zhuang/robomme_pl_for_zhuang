@@ -1,21 +1,15 @@
 {
   "action_name": "solve_put_into_bin",
   "success_conditions": [
-    "Any one sliding-window or final observation clearly shows the carried cube entering or inside the bin."
+    "The bin transfer finishes normally and the fingers were not fully closed immediately before release."
   ],
   "failure_cases": [
     {
       "id": "empty_transfer",
-      "condition": "The gripper visibly approaches the bin empty, without carrying a cube."
-    },
-    {
-      "id": "missed_destination",
-      "condition": "The carried cube is visibly dropped outside the bin opening."
+      "condition": "Both fingers were fully closed immediately before release over the bin."
     }
   ],
   "visual_guidance": [
-    "Inspect the bin opening in each sliding view. The simulator removes inserted cubes, so a later empty bin preserves confirmed entry.",
-    "A cube merely above the opening does not prove entry. An empty hand after release does not prove an empty approach.",
-    "Track the carried cube. Other cubes on the table do not prove a miss."
+    "The harness uses the pre-release finger positions. No visual confirmation of entry is required."
   ]
 }

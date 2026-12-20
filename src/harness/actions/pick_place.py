@@ -7,6 +7,7 @@ geometry reads; keep env, planner, waypoints, constants, and gripper timing.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -109,7 +110,9 @@ def solve_pickup(env: Any, planner: Any, obj_pose: Pose3D, obj_size: Size3D) -> 
     return res
 
 
-def solve_put_into_bin(env: Any, planner: Any) -> Any:
+def solve_put_into_bin(
+    env: Any, planner: Any, *, before_release: Callable[[list[float]], None] | None = None,
+) -> Any:
     """Port Oracle ``solve_putonto_whenhold_binspecial`` using env GT."""
 
     env = env.unwrapped
@@ -136,6 +139,9 @@ def solve_put_into_bin(env: Any, planner: Any) -> Any:
         waypoint_p=goal_pose_P,
         waypoint_q=grasp_pose_q,
     )
+    if before_release is not None:
+        # Same Panda joints as gripper_state_list. Copy before open_gripper mutates qpos.
+        before_release(env.agent.robot.qpos.reshape(-1)[7:9].tolist())
     planner.open_gripper()
 
     goal_pose_P = target_position.copy()

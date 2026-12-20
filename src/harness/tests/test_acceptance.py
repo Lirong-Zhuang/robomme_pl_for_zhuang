@@ -135,8 +135,7 @@ def test_binfill_pickup_retry_and_placement(tmp_path: Path):
                                         description="The blue cube rises with the fingers."))
     assert state["progress"]["completed_subgoal_ids"] == ["sg-0001"]
     assert state["last_verification"]["failure_id"] is None
-    # A cube visible only in an earlier process frame can already have been
-    # removed by the simulator. The verifier need not prove a separate release.
+    # Bin transfer uses a physical measurement, independent of cube visibility.
     placement = memory.build_followup_inputs(
         verification_parameters=config["verification"],
         subgoal_start_observations=[], recent_observations=["cube inside bin"],
@@ -144,11 +143,10 @@ def test_binfill_pickup_retry_and_placement(tmp_path: Path):
     )["acceptance_criteria"]
     assert "empty_grasp" not in str(placement)
     (entry,) = placement["success_conditions"]
-    assert "Any one sliding-window or final observation" in entry
-    assert "entering or inside" in entry and "gripper" not in entry
-    assert {case["id"] for case in placement["failure_cases"]} == {"empty_transfer", "missed_destination"}
-    assert "later empty bin" in str(placement["visual_guidance"])
-    assert "does not prove an empty approach" in str(placement["visual_guidance"])
+    assert "immediately before release" in entry
+    assert [case["id"] for case in placement["failure_cases"]] == ["empty_transfer"]
+    with pytest.raises(ValueError, match="failure_id"):
+        validate_failure_id("failed", "missed_destination", placement)
     recovery = dict(retry, status="failed", failure_id="empty_transfer",
                     description="The gripper was empty throughout the approach.")
     state = memory.commit_followup(memory.canonicalize_planner_output(recovery, first_plan=False))
