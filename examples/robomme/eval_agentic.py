@@ -78,6 +78,7 @@ from utils import TASK_NAME_LIST
 
 
 GROUNDING_CAMERA_NAME = "grounding_camera"
+BIN_FILL_DEPTH_JUMP_M = 0.015
 VLM_GROUNDING_IMAGE_SHAPE = (256, 256)
 ROBOMME_EPISODE_STATUSES = frozenset({"success", "fail", "timeout", "error"})
 
@@ -1904,7 +1905,13 @@ def run_episode(
         registry = build_action_registry()
         executor = ActionExecutor(runtime, registry)
         contracts = GroundingContractRegistry.from_catalog(ACTION_CATALOG_PATH)
+        segmenter = None
+        if task == "BinFill":
+            from harness.grounding import OpenCVSegmenter
+
+            segmenter = OpenCVSegmenter(compact_depth_jump_m=BIN_FILL_DEPTH_JUMP_M)
         pipeline = GroundingPipeline(
+            segmenter=segmenter,
             f2g_client=F2GClient(
                 base_url=args.f2g_url,
                 timeout_s=min(
@@ -2473,6 +2480,9 @@ def main() -> None:
         "bin_transfer_gripper_gate": {
             "sample_phase": "before_release", "closed_threshold_m": DEFAULT_GRIPPER_ENDPOINT_BUFFER,
         },
+        "binfill_segmentation": {
+            "method": "color_depth_flood_fill", "max_depth_jump_m": BIN_FILL_DEPTH_JUMP_M,
+        } if "BinFill" in tasks else None,
         "acceptance_knowledge_sha256": knowledge_sha256(),
         "tasks": tasks,
         "episode_ids": episode_ids,
@@ -2676,6 +2686,7 @@ def main() -> None:
         "agentic_version": requested_config["agentic_version"],
         "pickup_gripper_gate": requested_config["pickup_gripper_gate"],
         "bin_transfer_gripper_gate": requested_config["bin_transfer_gripper_gate"],
+        "binfill_segmentation": requested_config["binfill_segmentation"],
         "acceptance_knowledge_sha256": requested_config["acceptance_knowledge_sha256"],
         "tasks": tasks,
         "episode_ids": episode_ids,

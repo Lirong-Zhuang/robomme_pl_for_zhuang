@@ -189,6 +189,50 @@ def _distance_to_mask(mask: np.ndarray, point_xy: tuple[float, float]) -> float:
     return float(distance[y, x])
 
 
+def _color_depth_components(
+    raw_mask: np.ndarray,
+    frame: CameraFrame,
+    profile: SegmentationProfile,
+    max_depth_jump_m: float,
+) -> list[dict[str, Any]]:
+    """Group same-color pixels by adjacent depth, before closing any color gaps."""
+    # Work in raw depth units so 15 mm stays exactly 15 on a millimetre camera.
+    depth = frame.depth.astype(np.float32, copy=False)
+    tolerance = max_depth_jump_m / frame.depth_scale
+    valid = raw_mask & np.isfinite(depth) & (depth > 0)
+    # OpenCV reserves a one-pixel border. 1 blocks filling, 2 marks the current region.
+    blocked = np.pad((~valid).astype(np.uint8), 1, constant_values=1)
+    visited = blocked[1:-1, 1:-1]
+    # Floating range compares neighbours, not every pixel against the seed.
+    flags = 4 | cv2.FLOODFILL_MASK_ONLY | (2 << 8)
+    candidates = []
+    ys, xs = np.nonzero(valid)
+    for x, y in zip(xs.tolist(), ys.tolist(), strict=True):
+        if visited[y, x]:
+            continue
+        area, _, _, box = cv2.floodFill(
+            depth, blocked, (x, y), 0, loDiff=tolerance, upDiff=tolerance, flags=flags,
+        )
+        left, top, width, height = box
+        roi = np.s_[top:top + height, left:left + width]
+        window = visited[roi]
+        region = window == 2
+        window[region] = 1
+        if profile.min_area <= area <= profile.max_area_fraction * raw_mask.size:
+            mask = np.zeros_like(raw_mask)
+            mask[roi] = region
+            candidates.append({"mask": mask, "area": area, "bbox_xywh": box})
+    return candidates
+
+
+def _nearest_component(
+    candidates: list[dict[str, Any]], point_xy: tuple[float, float],
+) -> dict[str, Any]:
+    for candidate in candidates:
+        candidate["distance_px"] = _distance_to_mask(candidate["mask"], point_xy)
+    return min(candidates, key=lambda item: (item["distance_px"], -item["area"]))
+
+
 @dataclass
 class OpenCVSegmenter:
     """Segment target masks without predicting any metric object geometry."""
@@ -197,6 +241,7 @@ class OpenCVSegmenter:
         default_factory=lambda: dict(DEFAULT_PROFILES)
     )
     color_profile: SegmentationProfile = DEFAULT_COLOR_PROFILE
+    compact_depth_jump_m: float | None = None
 
     def _profile(self, name: str) -> SegmentationProfile:
         try:
@@ -281,20 +326,33 @@ class OpenCVSegmenter:
                 & (hsv[..., 2] >= profile.hsv_min_value)
             )
             mask_rule = "circular_hue_saturation_value"
-        candidates = _components(
-            _morphology(raw_mask, profile.morphology_px), profile
-        )
+        diagnostics = {}
+        depth_jump = self.compact_depth_jump_m if profile_name == "compact_colored" else None
+        if depth_jump is not None:
+            candidates = _color_depth_components(raw_mask, frame, profile, depth_jump)
+            diagnostics = {
+                "max_depth_jump_m": depth_jump,
+                "depth_candidate_areas_px": [item["area"] for item in candidates],
+                "color_only_fallback": not candidates,
+            }
+            if not candidates:
+                # Missing or unusable depth must not join separate same-color objects.
+                candidates = _components(raw_mask, profile)
+        else:
+            candidates = _components(_morphology(raw_mask, profile.morphology_px), profile)
         if not candidates:
             raise ValueError(
                 f"OpenCV found no {normalized_color!r} component for {profile_name}"
             )
-        for candidate in candidates:
-            distance = _distance_to_mask(candidate["mask"], point_xy)
-            candidate["distance_px"] = distance
-        best = min(
-            candidates,
-            key=lambda item: (item["distance_px"], -item["area"]),
-        )
+        best = _nearest_component(candidates, point_xy)
+        if depth_jump is not None:
+            diagnostics["selected_area_before_cleanup_px"] = best["area"]
+            # Clean only the selected object. Do not grow back into another component.
+            cleaned = _morphology(best["mask"], profile.morphology_px)
+            cleaned &= ~raw_mask | best["mask"]
+            remaining = _components(cleaned, profile)
+            if remaining:
+                best = _nearest_component(remaining, point_xy)
         image_diagonal = float(np.hypot(*frame.rgb.shape[:2]))
         confidence = float(
             np.clip(1.0 - best["distance_px"] / image_diagonal, 0.05, 1.0)
@@ -306,6 +364,7 @@ class OpenCVSegmenter:
             point_xy=point_xy,
             diagnostics={
                 "color": normalized_color,
+                **diagnostics,
                 "area_px": best["area"],
                 "bbox_xywh": best["bbox_xywh"],
                 "point_distance_px": best["distance_px"],

@@ -480,6 +480,7 @@ def test_resume_requires_same_acceptance_library(evaluator, tmp_path, monkeypatc
         assert record["agentic_version"] == "v1.2"
         assert record["pickup_gripper_gate"]["closed_threshold_m"] == 0.002
         assert record["bin_transfer_gripper_gate"] == {"sample_phase": "before_release", "closed_threshold_m": .002}
+        assert record["binfill_segmentation"] == {"method": "color_depth_flood_fill", "max_depth_jump_m": .015}
         assert record["acceptance_knowledge_sha256"] == evaluator.knowledge_sha256()
     monkeypatch.setattr(evaluator, "knowledge_sha256", lambda: "changed")
     with pytest.raises(RuntimeError, match="resume configuration differs"):
