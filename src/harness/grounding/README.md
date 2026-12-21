@@ -9,6 +9,13 @@ transform module converts the pose and size prediction to a world-frame
 `ObjectEstimate`, which the action registry binds to the ported Oracle Plus
 function.
 
+For every task, `compact_colored` splits same-color pixels at adjacent
+depth jumps above 15 mm. If no depth component passes the area limits,
+the segmenter falls back to connected regions of the raw color mask.
+It selects the region nearest the VLM point before morphological cleanup.
+Use `OpenCVSegmenter(compact_depth_jump_m=None)` for color-only comparisons.
+Other profiles retain their existing segmentation methods.
+
 ## Process boundary
 
 Keep the two Python environments separate:

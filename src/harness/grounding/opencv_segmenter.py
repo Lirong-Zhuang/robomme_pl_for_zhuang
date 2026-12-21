@@ -16,6 +16,7 @@ from .types import SegmentationResult
 
 
 REFERENCE_IMAGE_RESOLUTION = 256
+DEFAULT_COMPACT_DEPTH_JUMP_M = 0.015
 _REFERENCE_SEED_SEPARATION_PX = 15
 
 
@@ -241,7 +242,8 @@ class OpenCVSegmenter:
         default_factory=lambda: dict(DEFAULT_PROFILES)
     )
     color_profile: SegmentationProfile = DEFAULT_COLOR_PROFILE
-    compact_depth_jump_m: float | None = None
+    # Only compact_colored uses this threshold. Pass None for color-only comparisons.
+    compact_depth_jump_m: float | None = DEFAULT_COMPACT_DEPTH_JUMP_M
 
     def _profile(self, name: str) -> SegmentationProfile:
         try:

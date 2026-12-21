@@ -32,8 +32,12 @@ completion order, the last executed ID and up to three prior failures. All
 response retries see the same preview. A validated choice commits the change
 once. The planner selects an open ID, adds a step with `NEW`, or returns `STOP`.
 
-The default run is `runs/evaluation/agentic_v1.3/test_v1.3.5`. Generate fresh
-`task_config.v2` files with the v53 Init prompt. For repeated operations, Init
+The default run is `runs/evaluation/agentic_v1.3/test_v1.3.6`. All tasks now
+use a 15 mm adjacent-depth threshold for `compact_colored` targets. The
+run configuration and summary record this under `compact_colored_segmentation`.
+Use a fresh run directory to keep the previous segmentation results separate.
+
+The v53 Init prompt generates `task_config.v2` files. For repeated operations, Init
 requests a shared ordinal for all steps within each cycle. First Planning checks
 that the final cycle is complete before adding finishing steps. See the
 [v1.3 checklist](docs/agentic_v1.3_plan.md) for evaluation and remaining work.

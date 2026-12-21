@@ -48,6 +48,7 @@ from harness.grounding import convert_vlm_grounding_to_pixels
 from harness.grounding import depth_statistics
 from harness.grounding import remap_grounding_points
 from harness.grounding.contracts import pack_grasp_repair_grounding
+from harness.grounding.opencv_segmenter import DEFAULT_COMPACT_DEPTH_JUMP_M
 from harness.grounding.visualization import draw_grounding_overlay
 from harness.grounding_prompt import coordinate_instruction
 from harness.grounding_prompt import grasp_requirements
@@ -77,7 +78,7 @@ from utils import TASK_NAME_LIST
 
 
 GROUNDING_CAMERA_NAME = "grounding_camera"
-BIN_FILL_DEPTH_JUMP_M = 0.015
+AGENTIC_VERSION = "v1.3.6"
 VLM_GROUNDING_IMAGE_SHAPE = (256, 256)
 ROBOMME_EPISODE_STATUSES = frozenset({"success", "fail", "timeout", "error"})
 
@@ -221,7 +222,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--init-wrist", type=int, choices=(0, 1), default=0)
     parser.add_argument("--planner-attempts", type=int, default=3)
     parser.add_argument("--save-dir", type=Path, default=Path("runs/evaluation/agentic_v1.3"))
-    parser.add_argument("--run-name", type=_safe_name, default="test_v1.3.5")
+    parser.add_argument("--run-name", type=_safe_name, default=f"test_{AGENTIC_VERSION}")
     parser.add_argument(
         "--overwrite", action=argparse.BooleanOptionalAction, default=False
     )
@@ -1889,13 +1890,7 @@ def run_episode(
         registry = build_action_registry()
         executor = ActionExecutor(runtime, registry)
         contracts = GroundingContractRegistry.from_catalog(ACTION_CATALOG_PATH)
-        segmenter = None
-        if task == "BinFill":
-            from harness.grounding import OpenCVSegmenter
-
-            segmenter = OpenCVSegmenter(compact_depth_jump_m=BIN_FILL_DEPTH_JUMP_M)
         pipeline = GroundingPipeline(
-            segmenter=segmenter,
             f2g_client=F2GClient(
                 base_url=args.f2g_url,
                 timeout_s=min(
@@ -2459,15 +2454,15 @@ def main() -> None:
     f2g_health = F2GClient(base_url=args.f2g_url).health()
     example_mode = args.task_config_example_mode if args.use_task_config_examples else "disabled"
     requested_config = {
-        "agentic_version": "v1.3.5",
+        "agentic_version": AGENTIC_VERSION,
         "recent_failure_limit": RECENT_FAILURE_LIMIT,
         "pickup_gripper_gate": {"closed_threshold_m": DEFAULT_GRIPPER_ENDPOINT_BUFFER},
         "bin_transfer_gripper_gate": {
             "sample_phase": "before_release", "closed_threshold_m": DEFAULT_GRIPPER_ENDPOINT_BUFFER,
         },
-        "binfill_segmentation": {
-            "method": "color_depth_flood_fill", "max_depth_jump_m": BIN_FILL_DEPTH_JUMP_M,
-        } if "BinFill" in tasks else None,
+        "compact_colored_segmentation": {
+            "method": "color_depth_flood_fill", "max_depth_jump_m": DEFAULT_COMPACT_DEPTH_JUMP_M,
+        },
         "acceptance_knowledge_sha256": knowledge_sha256(),
         "tasks": tasks,
         "episode_ids": episode_ids,
@@ -2672,7 +2667,7 @@ def main() -> None:
         "recent_failure_limit": requested_config["recent_failure_limit"],
         "pickup_gripper_gate": requested_config["pickup_gripper_gate"],
         "bin_transfer_gripper_gate": requested_config["bin_transfer_gripper_gate"],
-        "binfill_segmentation": requested_config["binfill_segmentation"],
+        "compact_colored_segmentation": requested_config["compact_colored_segmentation"],
         "acceptance_knowledge_sha256": requested_config["acceptance_knowledge_sha256"],
         "tasks": tasks,
         "episode_ids": episode_ids,

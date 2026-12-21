@@ -492,15 +492,29 @@ def test_resume_requires_same_acceptance_library(evaluator, tmp_path, monkeypatc
     path = tmp_path / "test" / "same"
     for filename in ("run_config.json", "summary.json"):
         record = json.loads((path / filename).read_text())
-        assert record["agentic_version"] == "v1.3.5"
+        assert record["agentic_version"] == "v1.3.6"
         assert record["recent_failure_limit"] == 3
         assert record["pickup_gripper_gate"]["closed_threshold_m"] == 0.002
         assert record["bin_transfer_gripper_gate"] == {"sample_phase": "before_release", "closed_threshold_m": .002}
-        assert record["binfill_segmentation"] == {"method": "color_depth_flood_fill", "max_depth_jump_m": .015}
         assert record["acceptance_knowledge_sha256"] == evaluator.knowledge_sha256()
     monkeypatch.setattr(evaluator, "knowledge_sha256", lambda: "changed")
     with pytest.raises(RuntimeError, match="resume configuration differs"):
         evaluator.main()
+
+
+@pytest.mark.parametrize("task", ["BinFill", "PickXtimes"])
+def test_compact_segmentation_config_is_task_independent(evaluator, tmp_path, monkeypatch, mock_run, task):
+    _, _, episode = mock_run
+    episode.return_value["task"] = task
+    monkeypatch.setattr(sys, "argv", _args(tmp_path, "depth", "--tasks", task, shared=False))
+    evaluator.main()
+    for filename in ("run_config.json", "summary.json"):
+        record = json.loads((tmp_path / "test" / "depth" / filename).read_text())
+        assert record["tasks"] == [task]
+        assert "binfill_segmentation" not in record
+        assert record["compact_colored_segmentation"] == {
+            "method": "color_depth_flood_fill", "max_depth_jump_m": .015,
+        }
 
 
 def test_developer_log_records_executed_failure_and_next_selection(evaluator):

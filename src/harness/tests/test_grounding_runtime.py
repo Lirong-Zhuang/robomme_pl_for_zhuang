@@ -307,9 +307,7 @@ def test_colored_profile_selects_nearest_matching_component() -> None:
 
 @pytest.mark.parametrize("gap,jump", [(1, 0), (0, 16), (0, 60)])
 @pytest.mark.parametrize("pick_left", [True, False])
-def test_binfill_selects_one_cube_before_cleanup_and_calls_f2g_once(gap, jump, pick_left):
-    from harness.grounding.opencv_segmenter import OpenCVSegmenter
-
+def test_default_pipeline_selects_one_compact_cube_before_cleanup_and_calls_f2g_once(gap, jump, pick_left):
     rgb = np.zeros((256, 256, 3), dtype=np.uint8)
     rgb[30:50, 20:40] = rgb[30:50, 40 + gap:60 + gap] = [220, 45, 45]
     depth = np.full((256, 256), 500, dtype=np.uint16)
@@ -323,9 +321,7 @@ def test_binfill_selects_one_cube_before_cleanup_and_calls_f2g_once(gap, jump, p
             calls.append(mask.copy())
             return F2GPrediction(np.eye(4), np.full(3, 0.04))
 
-    result = GroundingPipeline(
-        f2g_client=RecordingF2G(), segmenter=OpenCVSegmenter(compact_depth_jump_m=.015),
-    ).build_action_request(
+    result = GroundingPipeline(f2g_client=RecordingF2G()).build_action_request(
         action_name="solve_pickup", frame=frame,
         grounding={
             "status": "ok", "image_ref": "current_front",
@@ -336,6 +332,7 @@ def test_binfill_selects_one_cube_before_cleanup_and_calls_f2g_once(gap, jump, p
     assert calls[0][40, 30] == pick_left and calls[0][40, 50] != pick_left
     mask = result.masks["object"]
     assert np.array_equal(mask.mask, calls[0])
+    assert mask.diagnostics["max_depth_jump_m"] == .015
     assert mask.diagnostics["depth_candidate_areas_px"] == [400, 400]
     assert mask.diagnostics["area_px"] == int(mask.mask.sum())
     assert not mask.diagnostics["color_only_fallback"]
@@ -343,7 +340,7 @@ def test_binfill_selects_one_cube_before_cleanup_and_calls_f2g_once(gap, jump, p
     json.dumps(mask.diagnostics)
 
 
-def test_binfill_floating_range_keeps_slope_and_threshold_inclusive():
+def test_compact_colored_floating_range_keeps_slope_and_threshold_inclusive():
     from harness.grounding.opencv_segmenter import OpenCVSegmenter
 
     rgb = np.zeros((256, 256, 3), dtype=np.uint8)
@@ -353,26 +350,27 @@ def test_binfill_floating_range_keeps_slope_and_threshold_inclusive():
     depth[:, 50:] += 14  # Local jump is exactly 15 mm, total span is 53 mm.
     frame = _synthetic_frame(rgb, depth)
     args = dict(point_xy=(34, 50), color_hint="red", profile_name="compact_colored")
-    result = OpenCVSegmenter(compact_depth_jump_m=.015).segment(frame, **args)
+    result = OpenCVSegmenter().segment(frame, **args)
     assert result.diagnostics["depth_candidate_areas_px"] == [800]
-    assert np.array_equal(result.mask, OpenCVSegmenter().segment(frame, **args).mask)
+    color_only = OpenCVSegmenter(compact_depth_jump_m=None).segment(frame, **args)
+    assert np.array_equal(result.mask, color_only.mask)
 
 
-def test_binfill_invalid_depth_falls_back_to_separate_color_regions():
+def test_compact_colored_invalid_depth_falls_back_to_separate_color_regions():
     from harness.grounding.opencv_segmenter import OpenCVSegmenter
 
     rgb = np.zeros((256, 256, 3), dtype=np.uint8)
     rgb[30:50, 20:40] = rgb[30:50, 41:61] = [220, 45, 45]
     depth = np.zeros((256, 256), dtype=np.float32)
     depth[:, :40] = np.nan
-    result = OpenCVSegmenter(compact_depth_jump_m=.015).segment(
+    result = OpenCVSegmenter().segment(
         _synthetic_frame(rgb, depth), point_xy=(30, 40), color_hint="red", profile_name="compact_colored",
     )
     assert result.diagnostics["color_only_fallback"]
     assert result.mask[40, 30] and not result.mask[40, 50]
 
 
-def test_depth_assistance_is_opt_in_and_only_for_compact_colored_objects():
+def test_depth_assistance_can_be_disabled_and_is_limited_to_compact_colored():
     from harness.grounding.opencv_segmenter import OpenCVSegmenter
 
     rgb = np.zeros((256, 256, 3), dtype=np.uint8)
@@ -380,8 +378,11 @@ def test_depth_assistance_is_opt_in_and_only_for_compact_colored_objects():
     depth = np.full((256, 256), 500, dtype=np.int16)
     depth[:, 40:] += 50
     frame = _synthetic_frame(rgb, depth)
-    for segmenter, profile in [(OpenCVSegmenter(), "compact_colored"),
-                               (OpenCVSegmenter(compact_depth_jump_m=.015), "peg_colored")]:
+    for segmenter, profile in [
+        (OpenCVSegmenter(compact_depth_jump_m=None), "compact_colored"),
+        (OpenCVSegmenter(), "peg_colored"),
+        (OpenCVSegmenter(), "container"),
+    ]:
         result = segmenter.segment(frame, point_xy=(30, 40), color_hint="red", profile_name=profile)
         assert result.mask[40, 30] and result.mask[40, 50]
         assert "max_depth_jump_m" not in result.diagnostics
