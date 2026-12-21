@@ -392,7 +392,8 @@ def _validate_task_config(
         template=followup_template,
         expected=(
             (
-                _KEYFRAME_FOLLOWUP_PLACEHOLDERS
+                (_KEYFRAME_FOLLOWUP_PLACEHOLDERS if uses_video_subgoal_list
+                 else _FOLLOWUP_PLANNING_PLACEHOLDERS | {"{saved_keyframe}"})
                 if uses_keyframes
                 else _FOLLOWUP_PLANNING_PLACEHOLDERS
             )
@@ -417,7 +418,7 @@ def _validate_task_config(
                     f"detail {forbidden_perception_term!r}"
                 )
         mentions_keyframe_save = "keyframe_save" in prompt_text
-        if mentions_keyframe_save != uses_keyframes:
+        if mentions_keyframe_save != (uses_keyframes and (prompt_name == "first_planning" or uses_video_subgoal_list)):
             raise ValueError(
                 f"{prompt_name} keyframe_save contract disagrees with keyframes"
             )

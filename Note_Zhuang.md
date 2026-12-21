@@ -23,6 +23,20 @@ The current workflow has three stages:
    request consumes the verified result, history and live scene. The harness
    validates the next selection and commits the transition once.
 
+### Agentic v2.0.0 development
+
+The first v2 change applies to `task_goal + keyframes` without a video list.
+First Planning describes matching reset evidence. The verifier uses the existing
+process window to describe later events. Follow-up Planning receives the current
+view and text, including evidence from this attempt. Images remain on disk for
+review. Goal-only and video-list tasks retain their runtime protocols.
+TaskMemory now writes only `task_state.json`. Use the episode and VLM logs
+to review earlier decisions and model calls.
+
+The shell launcher defaults to `runs/evaluation/agentic_v2.0/test_v2.0.0`. Use a fresh Init
+config with v54. See the [v2 development notes](docs/agentic_v2_plan.md) for
+the three-task command, capture rules, local tests and pending evaluation.
+
 ### Agentic v1.3 development checklist
 
 Both planning phases receive Init's ordering rules and stop condition directly.
@@ -32,7 +46,7 @@ completion order, the last executed ID and up to three prior failures. All
 response retries see the same preview. A validated choice commits the change
 once. The planner selects an open ID, adds a step with `NEW`, or returns `STOP`.
 
-The default run is `runs/evaluation/agentic_v1.3/test_v1.3.6`. All tasks now
+The v1.3 baseline is `runs/evaluation/agentic_v1.3/test_v1.3.6`. All tasks
 use a 15 mm adjacent-depth threshold for `compact_colored` targets. The
 run configuration and summary record this under `compact_colored_segmentation`.
 Use a fresh run directory to keep the previous segmentation results separate.
@@ -69,8 +83,8 @@ the three-state verification rules.
   Exhausting the correction budget ends the episode with an error.
 - Verifier JSON includes `failure_id`. A failed attempt uses a current case
   ID or `other` for an unlisted failure. Other statuses use JSON null.
-  Check `episodes.jsonl`, `task_events.jsonl` and `last_verification`
-  for the verdict and evidence. The run configuration pins the knowledge
+  Check `episode_log/ep_<id>.json` for decision history and
+  `task_state.json` for `last_verification`. The run configuration pins the knowledge
   library digest so a changed library requires a new run.
 
 ### Follow-up progress and recovery in v1.2.1
@@ -309,7 +323,7 @@ The bar reports only the task name, completed/total episodes, and percentage;
 separate status lines report init planning, in-task planning, execution, and
 verification transitions.
 Detailed evaluator output is redirected to
-`runs/evaluation/agentic_v1.3/server_logs/<run-name>_eval.log`. Each task/repeat
+`runs/evaluation/agentic_v2.0/server_logs/<run-name>_eval.log`. Each task/repeat
 stores the exact overall/wrist request images under `images/ep_<id>/`, annotated
 rollout videos under `videos/`, and one complete raw/parsed VLM trace per episode
 under `vlm_logs/`. Tasks that receive a pre-recorded demonstration additionally

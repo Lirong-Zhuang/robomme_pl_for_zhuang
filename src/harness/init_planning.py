@@ -313,7 +313,8 @@ def prepare_generated_task_config(
                 continue
             sections = _runtime_user_sections(phase, uses_video=uses_video, uses_keyframes=uses_keyframes)
             expected = _template_fields("\n\n".join(sections))
-            if phase == "followup_planning" or _template_fields(prompt.get("user_prompt_template")) != expected:
+            if (phase == "followup_planning" or (uses_keyframes and not uses_video)
+                    or _template_fields(prompt.get("user_prompt_template")) != expected):
                 normalized[phase] = dict(prompt, user_prompt_template="\n\n".join(sections))
         config = dict(config, vlm_prompts=normalized)
     return validate_task_config(
@@ -344,7 +345,10 @@ def _runtime_user_sections(phase: str, *, uses_video: bool, uses_keyframes: bool
     sections = ["Task goal\n{task_goal}", "Planning policy from Init\n{planning_policy}"]
     if uses_video and phase == "followup_planning":
         sections.append("Locked video-derived planning reference\n{video_subgoal_list}")
-    if uses_keyframes:
+    text_memory = uses_keyframes and not uses_video
+    if text_memory and phase == "followup_planning":
+        sections.append("Environment memory in capture order, including this attempt\n{saved_keyframe}")
+    elif uses_keyframes:
         sections.extend((
             "Applicable capture policy and save condition\n{keyframe_policy}",
             "Saved keyframe evidence for planning\n{saved_keyframe}",
@@ -363,22 +367,24 @@ def _runtime_user_sections(phase: str, *, uses_video: bool, uses_keyframes: bool
             "Task memory after this attempt\n{task_memory}",
             "Verification of last_executed_id (already reflected in the sequence)\n{verification_result}",
         ))
-        if uses_keyframes:
+        if uses_keyframes and uses_video:
             sections.extend((
                 "Pre-action baseline for capture\n{subgoal_start_observations}",
                 "Chronological process frames for capture\n{recent_observations}",
             ))
         sections.append("Current post-action observation\n{current_observation}")
         fields = "next_subgoal_id and grounding"
-    if uses_keyframes:
+    if uses_keyframes and (phase == "first_planning" or uses_video):
         sections.append(
             "If the active policy can accept an eligible frame, return its exact supplied observation "
             "ID as keyframe_save. Otherwise return null."
         )
         fields += ", plus keyframe_save"
-        if phase == "followup_planning":
+        if text_memory or phase == "followup_planning":
             fields += " and keyframe_description"
             sections.append("Describe the selected evidence in keyframe_description or use null if unsaved.")
+            if text_memory:
+                fields += " (also keyframe_stop_reached only for a sequence policy)"
     if phase == "followup_planning":
         return [*sections, f"Return one JSON object with {fields}. Use an open instance ID, NEW or STOP. "
                 "Only NEW needs next_subgoal_key, next_subgoal and arguments. "
@@ -558,12 +564,9 @@ def validate_task_config(
     followup_expected = set(FOLLOWUP_PLACEHOLDERS)
     if uses_keyframes:
         first_expected |= {"{keyframe_policy}", "{saved_keyframe}"}
-        followup_expected |= {
-            "{subgoal_start_observations}",
-            "{recent_observations}",
-            "{keyframe_policy}",
-            "{saved_keyframe}",
-        }
+        followup_expected.add("{saved_keyframe}")
+        if "video_subgoal_list" in sources:
+            followup_expected |= {"{subgoal_start_observations}", "{recent_observations}", "{keyframe_policy}"}
     if "video_subgoal_list" in sources:
         followup_expected.add("{video_subgoal_list}")
     actual_first = _template_fields(prompts["first_planning"]["user_prompt_template"])

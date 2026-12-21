@@ -322,20 +322,23 @@ def test_followup_renders_each_source_once(evaluator, tmp_path, path):
     expected = ["final"]
     if memory.uses_video_subgoal_list:
         inputs["video_subgoal_list"] = [{"arguments": {"identity": "locked identity"}}]
+    visual_reference = memory.uses_keyframes and memory.uses_video_subgoal_list
     if memory.uses_keyframes:
-        inputs["keyframe_policy"] = {"save_when": "sample cue"}
-        inputs["saved_keyframe"] = frame("saved")
-        expected = ["saved", "start", "recent", "final"]
+        inputs["keyframe_policy"] = {"save_when": "sample cue", "capture_available": True, "capture_mode": "single"}
+        inputs["saved_keyframe"] = {"description": "saved identity"} if memory.text_keyframes else frame("saved")
+        if visual_reference:
+            expected = ["saved", "start", "recent", "final"]
     verify, evidence = ev._build_verification_messages(config, inputs, tmp_path)
-    assert [Path(p).stem for p in evidence] == (["saved"] if memory.uses_keyframes else []) + [
+    assert [Path(p).stem for p in evidence] == (["saved"] if visual_reference else []) + [
         "start", "recent", "final",
     ]
     text = verify[1]["content"]
     assert text.count("sample condition") == 1
     assert "completed step" in text and "sequence entry" not in text
     assert "sample goal" in text and "blue" in text
-    assert verify[0]["content"] == ev.VERIFICATION_PROMPT
-    assert "next_subgoal" not in verify[0]["content"] and "sample cue" not in text
+    assert ("keyframe_description" in verify[0]["content"]) == memory.text_keyframes
+    assert "next_subgoal" not in verify[0]["content"]
+    assert text.count("sample cue") == int(memory.text_keyframes)
     assert "Previous miss" not in text
     inputs["verification_result"] = {"description": "Object lifted.", "status": "completed", "failure_id": None}
     messages, paths = ev._build_planner_messages(
@@ -350,7 +353,7 @@ def test_followup_renders_each_source_once(evaluator, tmp_path, path):
     assert "next_subgoal_id" in system and "next_subgoal_id" in user
     policy = json.JSONDecoder().raw_decode(user.split("Planning policy from Init\n")[1])[0]
     assert policy == {k: config["planning"][k] for k in ("ordering_rules", "stop_condition")}
-    assert ("keyframe_save" in system) == memory.uses_keyframes
+    assert ("keyframe_save" in system) == visual_reference
     assert "description, status, failure_id, next_subgoal_key" not in system
     assert "sample condition" not in user and user.count("Object lifted.") == 1
     assert user.count("completed step") == user.count("sequence entry") == 1
@@ -358,7 +361,8 @@ def test_followup_renders_each_source_once(evaluator, tmp_path, path):
     for field in ("plan_progress", "expected_successor", "planning_mode", "remaining_by_color", "next_swing_side"):
         assert field not in system + user
     assert user.count("locked identity") == int(memory.uses_video_subgoal_list)
-    assert user.count("sample cue") == int(memory.uses_keyframes)
+    assert user.count("sample cue") == int(visual_reference)
+    assert user.count("saved identity") == int(memory.text_keyframes)
     assert [Path(p).stem for p in paths] == expected
 
 
@@ -492,7 +496,7 @@ def test_resume_requires_same_acceptance_library(evaluator, tmp_path, monkeypatc
     path = tmp_path / "test" / "same"
     for filename in ("run_config.json", "summary.json"):
         record = json.loads((path / filename).read_text())
-        assert record["agentic_version"] == "v1.3.6"
+        assert record["agentic_version"] == "v2.0.0"
         assert record["recent_failure_limit"] == 3
         assert record["pickup_gripper_gate"]["closed_threshold_m"] == 0.002
         assert record["bin_transfer_gripper_gate"] == {"sample_phase": "before_release", "closed_threshold_m": .002}
@@ -600,6 +604,8 @@ def split_followup(evaluator, tmp_path, request):
     current = (dict(subgoal_key="press_button", subgoal="press the button", arguments={})
                if memory.uses_keyframes else
                dict(subgoal_key="put_into_bin", subgoal="put it into the bin", arguments={}))
+    if variant == "task_goal_plus_keyframes.json":
+        current = dict(subgoal_key="press_first_button", subgoal="press the first button", arguments={})
     no_point = {"status": "not_required", "image_ref": None, "targets": {}}
     is_bin = not visual_release and not memory.uses_keyframes
     sequence = [current]
@@ -617,7 +623,9 @@ def split_followup(evaluator, tmp_path, request):
     attempts = []
 
     def run(*replies, fingers=None, pre_release=None, commit=None):
+        policy_index = ev._active_keyframe_policy(memory)
         inputs = memory.build_followup_inputs(
+            keyframe_policy_index=policy_index,
             verification_parameters=params, subgoal_start_observations=start, recent_observations=recent,
             current_observation=final,
         )
@@ -626,12 +634,15 @@ def split_followup(evaluator, tmp_path, request):
             client=client, memory=memory, task_config=config, inputs=inputs, run_dir=tmp_path,
             contracts=contracts, point_coordinate_space="pixel", attempts=2, native_step=17,
             episode_deadline=time.monotonic() + 30, record_attempt=attempts.append,
-            commit=commit or memory.commit_followup, finger_positions=fingers, pre_release_finger_positions=pre_release,
+            commit=lambda output, _: (commit or memory.commit_followup)(output),
+            decision_index=1, policy_index=policy_index, finger_positions=fingers, pre_release_finger_positions=pre_release,
         )
 
     plan = {"next_subgoal_id": "sg-0001" if memory.uses_keyframes else ("sg-0002" if is_bin else "NEW"),
             "next_subgoal_key": "press_button", "next_subgoal": "press the button",
             "arguments": {}, "grounding": no_point}
+    if memory.uses_keyframes:
+        plan.update(next_subgoal_key=current["subgoal_key"], next_subgoal=current["subgoal"])
     return run, memory, attempts, plan
 
 
@@ -871,16 +882,44 @@ def test_split_failed_stage_never_commits_partial_state(split_followup, stage):
 def test_in_progress_keeps_capture_evidence_separate_from_verdict(split_followup):
     run, memory, attempts, plan = split_followup
     verdict = dict(description="Withdrawal not visible.", status="in_progress", failure_id=None)
-    plan["keyframe_save"] = "recent_0_front"
     captured = "The white disk marks a red cube at the left."
-    result = run(verdict, plan, dict(plan, keyframe_description=captured))
-    assert "keyframe_description" in attempts[1]["validation_error"]
-    assert attempts[0]["images"] == attempts[2]["images"]
+    update = dict(verdict, keyframe_save="recent_0_front", keyframe_description=captured)
+    with mock.patch.object(memory, "save_keyframe_selection", wraps=memory.save_keyframe_selection) as save:
+        result = run(update, dict(plan, keyframe_save="current_front"), plan)
+    save.assert_called_once()
+    assert "Omit all keyframe fields" in attempts[1]["validation_error"]
     assert len(attempts) == 3 and result["verification"]["attempts"] == 1
+    assert len(attempts[0]["images"]) == 5
+    for attempt in attempts[1:]:
+        assert attempt["images"] == attempts[0]["images"][-2:-1]
+        assert captured in attempt["messages"][1]["content"]
     assert memory.current_execution()["attempt"] == 2
     assert memory.load_state()["last_verification"]["description"] == verdict["description"]
-    assert result["planning"]["output"]["keyframe_description"] == captured
+    assert result["verification"]["output"] == verdict
+    assert result["planning"]["output"] == plan
     assert result["output"]["keyframe_save"] == "recent_0_front"
+    saved = memory.load_state()["persistent_facts"]["keyframes"]["highlight_reveal"]
+    assert saved["description"] == captured and saved["image_path"].endswith("recent_0_front_overall.png")
+    assert not (memory.episode_dir / "task_events.jsonl").exists()
+
+    attempts.clear()
+    run(verdict, plan)
+    assert [len(a["images"]) for a in attempts] == [5, 1]
+    for attempt in attempts:
+        assert captured in attempt["messages"][1]["content"]
+        assert "keyframe_save" not in attempt["messages"][0]["content"]
+
+
+@pytest.mark.parametrize("split_followup", ["task_goal_plus_keyframes_single_reference.json"], indirect=True)
+def test_text_capture_validation_retries_only_verifier(split_followup):
+    run, memory, attempts, plan = split_followup
+    verdict = dict(description="Waiting for withdrawal.", status="in_progress", failure_id=None)
+    bad = dict(verdict, keyframe_save="invented", keyframe_description="Untrusted fact")
+    result = run(bad, dict(verdict, keyframe_save=None, keyframe_description=None), plan)
+    assert "supplied overall ID" in attempts[0]["validation_error"]
+    assert result["environment_update"] is None
+    assert "Untrusted fact" not in attempts[-1]["messages"][1]["content"]
+    assert not memory.load_state()["persistent_facts"]
 
 
 def test_planner_retries_use_the_same_post_verdict_memory_and_commit_once(split_followup):
@@ -899,3 +938,90 @@ def test_planner_retries_use_the_same_post_verdict_memory_and_commit_once(split_
     assert result["output"]["next_subgoal"] == attempts[-1]["output"]["next_subgoal"] == "press the button"
     assert memory.load_state()["progress"]["completed_subgoal_ids"] == ["sg-0001"]
     assert memory.current_execution()["instance_id"] == "sg-0002"
+
+
+def test_reset_text_capture_needs_one_request(evaluator, tmp_path, monkeypatch):
+    ev = evaluator
+    config = json.loads((EXAMPLES / "task_goal_plus_keyframes_single_reference.json").read_text())
+    monkeypatch.setattr(sys, "argv", _args(tmp_path, "reset"))
+    args = ev.parse_args()
+    args.max_decisions = 0  # Exercise real reset, first plan, evidence export and log writes only.
+    runtime = mock.MagicMock()
+    frame = np.zeros((256, 256, 3), np.uint8)
+    runtime.reset.return_value = ({"front_rgb_list": [frame], "wrist_rgb_list": [frame]}, {"task_goal": "Pick."})
+    runtime.env.unwrapped.evaluate.return_value = {}
+    monkeypatch.setattr(ev, "OraclePlusPlannerRuntime", mock.Mock(return_value=runtime))
+    monkeypatch.setattr(ev, "_make_env_with_grounding_camera", mock.Mock())
+    monkeypatch.setattr(ev, "build_action_registry", lambda: {s["action_name"] for s in config["subgoals"]})
+    monkeypatch.setattr(ev, "GroundingPipeline", mock.Mock())
+    monkeypatch.setattr(ev, "F2GClient", mock.Mock())
+    monkeypatch.setattr(ev, "RolloutRecorder", mock.Mock(return_value=mock.Mock(
+        frame_count=0, fps=30, has_frames=False, stream_error=None,
+    )))
+    press = dict(subgoal_key="press_button", subgoal="press the button", arguments={})
+    caption = "The white disk marks the green cube left of the button."
+    reply = dict(subgoal_sequence=[press], next_subgoal_key="press_button", next_subgoal="press the button",
+                 arguments={}, grounding={"status": "not_required", "image_ref": None, "targets": {}},
+                 keyframe_save="current_front", keyframe_description=caption)
+    client = mock.Mock(max_tokens=1024)
+    client.infer_json.return_value = (reply, json.dumps(reply), 20, 25)
+    record = ev.run_episode(
+        task="PickHighlight", episode_id=0, repeat_id=1, args=args, task_config=config,
+        verification=ev.followup_verification_parameters(config["verification"]), client=client, run_dir=tmp_path,
+    )
+    assert record["termination_reason"] == "planner_decision_limit", record.get("traceback")
+    client.infer_json.assert_called_once()
+    source = Path(record["artifacts"]["information_sources_dir"]) / "keyframes.json"
+    saved = json.loads(source.read_text())["persistent_facts"]["keyframes"]["highlight_reveal"]
+    assert saved["description"] == caption and Path(saved["image_path"]).is_file()
+    assert record["decisions"][0]["environment_update"]["description"] == caption
+
+
+@pytest.mark.parametrize("split_followup", ["task_goal_plus_keyframes.json"], indirect=True)
+def test_text_sequence_retains_identity_and_closes_at_first_settled_view(split_followup):
+    run, memory, attempts, plan = split_followup
+    initial = "Red at the left, blue at the right."
+    memory.save_keyframe_selection(keyframe_save="initial", observation_paths={"initial": "/evidence/reset.png"},
+                                   description=initial)
+    verdict = dict(description="Waiting for withdrawal.", status="in_progress", failure_id=None)
+    motion = "The cover from the left is moving behind the right cover."
+    event = dict(verdict, keyframe_save="recent_0_front", keyframe_description=motion, keyframe_stop_reached=False)
+    run(event, plan)
+    assert run(event, plan)["environment_update"] is None
+    final = "Swap settled. Red is under the right cover, blue under the left."
+    run(dict(event, keyframe_save="current_front", keyframe_description=final, keyframe_stop_reached=True), plan)
+    run(verdict, plan)
+    saved = memory.load_state()["persistent_facts"]["keyframes"]["container_swap_sequence"]
+    assert [s["description"] for s in saved] == [motion, final]
+    assert saved[-1]["stop_reached"] is True
+    assert "keyframe_save" not in attempts[-2]["messages"][0]["content"]
+    for attempt in attempts[-4:]:
+        text = attempt["messages"][1]["content"]
+        assert initial in text and motion in text and "/evidence/reset.png" not in text
+        if attempt["phase"] == "followup_planning":
+            assert text.index(initial) < text.index(motion) < text.index(final)
+            assert "stop_when" not in text and len(attempt["images"]) == 1
+            assert '"stop_reached": true' in text
+
+
+@pytest.mark.parametrize("split_followup", ["task_goal_plus_keyframes_single_reference.json"], indirect=True)
+def test_pending_text_capture_cannot_override_empty_grasp(split_followup):
+    run, memory, attempts, _ = split_followup
+    pickup = dict(next_subgoal_id="NEW", next_subgoal_key="pickup_highlighted_cube",
+                  next_subgoal="pick up the first highlighted cube described as the red cube",
+                  arguments={"ordinal": "first", "identity": "the red cube"},
+                  grounding={"status": "ok", "image_ref": "current_front",
+                             "targets": {"object": {"point_xy": [120, 115], "color_hint": "red"}}})
+    run(dict(description="Press visible.", status="completed", failure_id=None,
+             keyframe_save=None, keyframe_description=None), pickup)
+    attempts.clear()
+    pickup["next_subgoal_id"] = memory.current_execution()["instance_id"]
+    update = dict(keyframe_save="current_front", keyframe_description="White disk under red cube.")
+    result = run(update, pickup, fingers=[0, 0])
+    assert result["verification"]["source"] == "gripper_gate"
+    assert result["verification"]["output"]["failure_id"] == "empty_grasp"
+    assert "Return only the keyframe fields" in attempts[0]["messages"][0]["content"]
+    assert update["keyframe_description"] in attempts[1]["messages"][1]["content"]
+    attempts.clear()
+    run(pickup, fingers=[0, 0])
+    assert [a["phase"] for a in attempts] == ["followup_planning"]

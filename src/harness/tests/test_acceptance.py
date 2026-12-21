@@ -125,7 +125,7 @@ def test_binfill_pickup_retry_and_placement(tmp_path: Path):
         assert memory.load_state() == before
     state = memory.commit_followup(memory.canonicalize_planner_output(output, first_plan=False))
     assert state["last_verification"]["failure_id"] == "empty_grasp"
-    assert memory.query_events()[-1]["failure_id"] == "empty_grasp"
+    assert memory.load_state()["recent_failures"][-1]["failure_id"] == "empty_grasp"
     assert state["progress"]["completed_subgoal_ids"] == []
     assert state["current_subgoal"]["attempt"] == 2
 

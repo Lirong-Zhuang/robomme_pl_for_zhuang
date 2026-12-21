@@ -60,12 +60,15 @@ from harness.init_planning import EXAMPLE_MODES
 from harness.init_planning import init_prompt_version
 from harness.init_planning import run_init_planning
 from harness.init_planning import validate_task_config
-from harness.prompts.verification import VERIFICATION_PROMPT
+from harness.prompts.verification import capture_prompt
+from harness.prompts.verification import verification_prompt
 from harness.prompts.verification import verification_sections
 from harness.task_memory import RECENT_FAILURE_LIMIT
 from harness.task_memory import SubgoalResolver
 from harness.task_memory import TaskMemory
 from harness.task_memory import followup_verification_parameters
+from harness.task_memory import sequence_closed
+from harness.task_memory import uses_text_keyframes
 from harness.vlm_client import AgenticVLMClient
 from harness.vlm_client import VLMJSONResponseError
 from mme_vla_suite.reporter_gripper_tool import DEFAULT_GRIPPER_ENDPOINT_BUFFER
@@ -78,7 +81,8 @@ from utils import TASK_NAME_LIST
 
 
 GROUNDING_CAMERA_NAME = "grounding_camera"
-AGENTIC_VERSION = "v1.3.6"
+AGENTIC_VERSION = "v2.0.0"
+_CAPTURE_FIELDS = {"keyframe_save", "keyframe_description", "keyframe_stop_reached"}
 VLM_GROUNDING_IMAGE_SHAPE = (256, 256)
 ROBOMME_EPISODE_STATUSES = frozenset({"success", "fail", "timeout", "error"})
 
@@ -221,7 +225,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--init-overall", type=int, choices=(0, 1), default=1)
     parser.add_argument("--init-wrist", type=int, choices=(0, 1), default=0)
     parser.add_argument("--planner-attempts", type=int, default=3)
-    parser.add_argument("--save-dir", type=Path, default=Path("runs/evaluation/agentic_v1.3"))
+    parser.add_argument("--save-dir", type=Path, default=Path("runs/evaluation/agentic_v2"))
     parser.add_argument("--run-name", type=_safe_name, default=f"test_{AGENTIC_VERSION}")
     parser.add_argument(
         "--overwrite", action=argparse.BooleanOptionalAction, default=False
@@ -426,6 +430,8 @@ def _prediction_log(output: Mapping[str, Any], *, current_subgoal: str | None) -
         prediction["next_subgoal_id"] = output["next_subgoal_id"]
     if "status" in output:
         prediction.update(status=output["status"], failure_id=output.get("failure_id"))
+    if "keyframe_description" in output:
+        prediction.update({k: output[k] for k in _CAPTURE_FIELDS if k in output})
     grounding = output.get("grounding")
     targets = grounding.get("targets") if isinstance(grounding, Mapping) else None
     if isinstance(targets, Mapping):
@@ -872,11 +878,16 @@ def _render_prompt_inputs(
 
 def _build_verification_messages(
     task_config: Mapping[str, Any], inputs: Mapping[str, Any], run_dir: Path,
+    *, memory_only: bool = False,
 ) -> tuple[list[dict[str, str]], list[str]]:
-    template = "\n\n".join(verification_sections(uses_keyframes=bool(task_config.get("keyframes"))))
+    write_memory = uses_text_keyframes(task_config) and inputs["keyframe_policy"]["capture_available"]
+    mode = inputs["keyframe_policy"]["capture_mode"] if write_memory else None
+    template = "\n\n".join(verification_sections(
+        uses_keyframes=bool(task_config.get("keyframes")), write_memory=write_memory, memory_only=memory_only,
+    ))
     user, paths = _render_prompt_inputs(template, inputs, run_dir)
     return [
-        {"role": "system", "content": VERIFICATION_PROMPT},
+        {"role": "system", "content": verification_prompt(capture_mode=mode, memory_only=memory_only)},
         {"role": "user", "content": user},
     ], paths
 
@@ -902,7 +913,17 @@ def _build_planner_messages(
         use_instance_ids=not first_plan,
     )
     system_prompt += "\n\n" + render_subgoal_arguments(resolver, first_plan=first_plan)
-    if "keyframe_policy" in inputs:
+    text_memory = uses_text_keyframes(task_config)
+    if text_memory:
+        if first_plan:
+            system_prompt += "\n\n" + capture_prompt(inputs["keyframe_policy"]["capture_mode"])
+        else:
+            system_prompt += (
+                "\n\nUse the supplied environment descriptions for identity, including transient cues "
+                "that disappeared. Resolve motion in order. Ground only on the current view. "
+                "Do not select frames or write memory."
+            )
+    elif "keyframe_policy" in inputs:
         system_prompt += (
             "\n\nUse the labeled keyframes from all supplied policies for planning. "
             "Each label identifies when that image was captured relative to execution. "
@@ -920,7 +941,9 @@ def _build_planner_messages(
                 + video_config["description_instruction"]
             )
     else:
-        system_prompt += "\n\n" + render_followup_output(uses_keyframes=bool(task_config.get("keyframes")))
+        system_prompt += "\n\n" + render_followup_output(
+            uses_keyframes=bool(task_config.get("keyframes")) and not text_memory,
+        )
     return (
         [
             {"role": "system", "content": system_prompt},
@@ -940,7 +963,7 @@ def _active_keyframe_policy(memory: TaskMemory) -> int:
             value = value.get(part) if isinstance(value, Mapping) else None
         if value is None:
             return index
-        if policy["capture_mode"] == "sequence" and len(value) < policy["frame_count"]:
+        if policy["capture_mode"] == "sequence" and not sequence_closed(policy, value):
             return index
     return len(memory.keyframe_policies) - 1
 
@@ -973,6 +996,56 @@ def _keyframe_capture_context(
     else:
         when = f"during execution of subgoal {executed_subgoal_key}"
     return f"{when} (selected in planning call {planning_call})"
+
+
+def _text_capture(
+    reply: Mapping[str, Any], policy: Mapping[str, Any], paths: Mapping[str, str],
+) -> dict[str, Any]:
+    """Validate before either the verdict or the plan can advance state."""
+    fields = {"keyframe_save", "keyframe_description"}
+    if policy["capture_mode"] == "sequence":
+        fields.add("keyframe_stop_reached")
+    if _CAPTURE_FIELDS.intersection(reply) != fields:
+        raise ValueError(f"Expected capture fields: {sorted(fields)}")
+    selected = reply["keyframe_save"]
+    description = reply["keyframe_description"]
+    stop = reply.get("keyframe_stop_reached", False)
+    if type(stop) is not bool:
+        raise ValueError("keyframe_stop_reached must be boolean")
+    if selected is None:
+        if description is not None or stop:
+            raise ValueError("Without a frame, use null keyframe_description and no terminal event")
+        return {}
+    if not isinstance(selected, str) or selected not in paths or not policy["capture_available"]:
+        raise ValueError(f"keyframe_save must be a supplied overall ID from {list(paths)} or null")
+    if not isinstance(description, str) or not description.strip() or "<image>" in description:
+        raise ValueError("keyframe_description must be nonempty plain text")
+    return {"observation_id": selected, "description": description.strip(), "stop_reached": stop}
+
+
+def _planner_environment_history(
+    inputs: Mapping[str, Any], capture: Mapping[str, Any],
+) -> list[dict[str, Any]] | None:
+    """Present earlier policies first, without writer instructions or image references."""
+    history = []
+    for saved in [*inputs.get("retained_keyframes", []), inputs["saved_keyframe"]]:
+        if not saved:
+            continue
+        for item in saved.get("observations", [saved]):
+            history.append({
+                "cue": saved["task_state_ref"].rsplit(".", 1)[-1],
+                "when": item.get("capture_context", "earlier"),
+                "description": item["description"],
+            })
+        if saved.get("stop_reached"):
+            history[-1]["stop_reached"] = True
+    if capture:
+        history.append({
+            "cue": inputs["keyframe_policy"]["task_state_field"].rsplit(".", 1)[-1],
+            "when": "latest attempt", "description": capture["description"],
+            **({"stop_reached": True} if capture["stop_reached"] else {}),
+        })
+    return history or None
 
 
 def _validate_keyframe_candidate(
@@ -1323,6 +1396,8 @@ def _infer_followup(
     attempts: int,
     episode_deadline: float,
     native_step: int,
+    decision_index: int,
+    policy_index: int,
     record_attempt: Any,
     commit: Any,
     finger_positions: Any = None,
@@ -1360,7 +1435,11 @@ def _infer_followup(
         for key in ("vlm_latency_ms", "request_to_json_ms"):
             totals[key] += item[key]
         evidence = inputs
-        if phase == "followup_planning" and not memory.uses_keyframes:
+        if phase == "verification" and memory.text_keyframes:
+            evidence = {k: inputs[k] for k in (
+                "subgoal_start_observations", "recent_observations", "current_observation",
+            )}
+        if phase == "followup_planning" and (memory.text_keyframes or not memory.uses_keyframes):
             evidence = {"current_observation": planner_inputs["current_observation"]}
         if phase == "followup_planning" and not item.get("validation_error"):
             # Resolve ID-only predictions for the developer log without changing the model reply.
@@ -1368,29 +1447,58 @@ def _infer_followup(
             item = {**item, "output": {**item["output"], **fields}}
         record_attempt({**item, **gate_log, "phase": phase, "image_inputs": evidence})
 
+    paths = _observation_path_map([
+        *inputs["subgoal_start_observations"], *inputs["recent_observations"], inputs["current_observation"],
+    ]) if memory.uses_keyframes else {}
+    writing = memory.text_keyframes and inputs["keyframe_policy"]["capture_available"]
+    capture: dict[str, Any] = {}
+    memory_only = harness_verdict is not None and writing
+    if memory_only:
+        gate_log["memory_only"] = True
+
     def verify(reply: dict[str, Any], _attempt: int) -> None:
-        reply.update(memory.canonicalize_verification(reply, execution))
+        update = _text_capture(reply, inputs["keyframe_policy"], paths) if writing else {}
+        outcome = {k: v for k, v in reply.items() if not writing or k not in _CAPTURE_FIELDS}
+        if memory_only:
+            if outcome:
+                raise ValueError("The gripper gate decided the outcome. Return only capture fields.")
+        else:
+            reply.update(memory.canonicalize_verification(outcome, execution))
+        if not update:
+            return
+        sequence = (inputs["saved_keyframe"] or {}).get("observations")
+        if (sequence and not update["stop_reached"]
+                and sequence[-1]["description"] == update["description"]):
+            return
+        capture.update(update)
 
     if harness_verdict is not None:
         verdict = memory.canonicalize_verification(harness_verdict, execution)
         gate_log["gate_verdict"] = verdict
+    if harness_verdict is not None and not writing:
         verification_raw = None
-        # No verifier request or attached images. The planner still needs the fresh frame.
         counts = {f"{part}_{view}": 0 for view in ("overall", "wrist")
                   for part in ("init", "sliding", "current", "k")}
     else:
-        messages, images = _build_verification_messages(task_config, inputs, run_dir)
+        messages, images = _build_verification_messages(task_config, inputs, run_dir, memory_only=memory_only)
         counts = _check_followup_images(images, inputs, native_step)
-        verdict, verification_raw, _, _ = _infer_and_commit(
+        response, verification_raw, _, _ = _infer_and_commit(
             client=client, messages=messages, images=images, attempts=attempts,
             planning_phase="verification", validate_and_commit=verify,
             attempt_callback=lambda item: log_attempt("verification", item),
             episode_deadline=episode_deadline,
         )
+        if not memory_only:
+            verdict = {k: response[k] for k in ("description", "status", "failure_id")}
     # Freeze one post-verdict preview for all retries. Only a valid plan writes state.
     preview = memory.planner_memory(execution, verdict)
     planner_inputs = {**inputs, "verification_result": verdict, "task_memory": preview}
-    if memory.information_sources == ("task_goal",) and "overall" in inputs["current_observation"]:
+    if memory.text_keyframes:
+        for field in ("subgoal_start_observations", "recent_observations", "keyframe_policy", "retained_keyframes"):
+            planner_inputs.pop(field, None)
+        planner_inputs["saved_keyframe"] = _planner_environment_history(inputs, capture)
+    single_view = memory.text_keyframes or memory.information_sources == ("task_goal",)
+    if single_view and "overall" in inputs["current_observation"]:
         # Leave verifier evidence intact. Keep wrist-only camera experiments usable.
         planner_inputs["current_observation"] = {
             k: v for k, v in inputs["current_observation"].items() if k != "wrist"
@@ -1406,12 +1514,17 @@ def _infer_followup(
             raise ValueError("Return only the next plan. Omit description, status and failure_id.")
         if "next_subgoal_id" not in reply:
             raise ValueError("Select next_subgoal_id from task_memory or use NEW or STOP")
+        if memory.text_keyframes and _CAPTURE_FIELDS.intersection(reply):
+            raise ValueError("Return only the next plan. Omit all keyframe fields.")
         combined = memory.canonicalize_planner_output({**reply, **verdict}, first_plan=False)
-        if combined.get("keyframe_save") is not None:
+        if memory.text_keyframes:
+            combined["keyframe_save"] = capture.get("observation_id")
+        elif combined.get("keyframe_save") is not None:
             description = reply.get("keyframe_description")
             if not isinstance(description, str) or not description.strip():
                 raise ValueError("Saving a keyframe requires a non-empty keyframe_description")
-        commit(combined)
+        _validate_keyframe_candidate(combined, inputs.get("keyframe_policy", {}), paths)
+        commit(combined, planner_inputs if memory.text_keyframes else inputs)
         decision.update(combined)
 
     plan_output, raw, _, _ = _infer_and_commit(
@@ -1420,7 +1533,18 @@ def _infer_followup(
         attempt_callback=lambda item: log_attempt("followup_planning", item),
         episode_deadline=episode_deadline,
     )
+    if memory.uses_keyframes and decision.get("keyframe_save") is not None:
+        selected = decision["keyframe_save"]
+        memory.save_keyframe_selection(
+            keyframe_save=selected, observation_paths=paths, policy_index=policy_index,
+            description=capture["description"] if memory.text_keyframes else plan_output["keyframe_description"],
+            stop_reached=capture.get("stop_reached", False),
+            capture_context=_keyframe_capture_context(
+                selected, planning_call=decision_index, executed_subgoal_key=execution["subgoal_key"],
+            ),
+        )
     return {
+        **({"environment_update": capture or None} if writing else {}),
         "view_counts": counts,
         "recent_failures": preview["recent_failures"],
         "task_memory": preview,
@@ -1940,7 +2064,12 @@ def run_episode(
 
         initial_paths = _observation_path_map(initial_observations)
 
+        initial_capture = {}
+
         def commit_first(output: dict[str, Any], _attempt: int) -> None:
+            nonlocal initial_capture
+            if memory.text_keyframes:
+                initial_capture = _text_capture(output, first_inputs["keyframe_policy"], initial_paths)
             _canonicalize_planner_subgoals(memory, output, first_plan=True)
             _validate_keyframe_candidate(output, first_inputs.get("keyframe_policy", {}), initial_paths)
             _validate_next_grounding(
@@ -1952,6 +2081,10 @@ def run_episode(
                 repair=repair_first_grasp,
             )
             memory.commit_first_plan(task_goal=task_goal, planner_output=output)
+            if memory.text_keyframes:
+                output["keyframe_description"] = initial_capture.get("description")
+                if first_inputs["keyframe_policy"]["capture_mode"] == "sequence":
+                    output["keyframe_stop_reached"] = initial_capture.get("stop_reached", False)
 
         first_call_frame = int(
             getattr(runtime.env.unwrapped, "elapsed_steps", 0)
@@ -1991,7 +2124,9 @@ def run_episode(
                 ),
                 None,
             )
-            if selected is not None:
+            if memory.text_keyframes:
+                description = initial_capture.get("description")
+            elif selected is not None:
                 keyframe_log_inputs = {
                     "current_observation": selected,
                     "task_state": [],
@@ -2023,6 +2158,7 @@ def run_episode(
                 description=description,
                 policy_index=policy_index,
                 capture_context=_keyframe_capture_context(selected_id, planning_call=0),
+                stop_reached=initial_capture.get("stop_reached", False),
             )
         _write_information_source_artifacts(memory, source_dir)
         first_resolution = _decision_summary(memory, first_output)
@@ -2030,6 +2166,7 @@ def run_episode(
             {
                 "call": 0,
                 "type": "first_planning",
+                **({"environment_update": initial_capture or None} if memory.text_keyframes else {}),
                 "output": first_output,
                 "raw_response": raw,
                 "decision": first_resolution,
@@ -2124,14 +2261,7 @@ def run_episode(
                 frame=frame,
                 grounded=grounded,
             )
-            artifact_refs = [
-                *grounding_artifacts["masks"].values(),
-                *grounding_artifacts["overlays"].values(),
-            ]
-            memory.record_action_started(
-                mask_paths=grounding_artifacts["masks"],
-                overlay_paths=grounding_artifacts["overlays"],
-            )
+            memory.record_action_started()
             # The newest of the k distinct action steps is the current observation.
             recent_samples: deque[tuple[int, tuple[np.ndarray, np.ndarray]]] = deque(
                 maxlen=verification_k
@@ -2160,11 +2290,7 @@ def run_episode(
             if native_execution is None:
                 raise RuntimeError("ActionExecutor did not retain native execution")
             final_pair = _observation_pairs(native_execution.obs_batch)[-1]
-            memory.record_action_finished(
-                runtime_status=action_result.status,
-                artifact_refs=artifact_refs,
-                simulator_frame_count=action_result.simulator_frame_count,
-            )
+            memory.record_action_finished(runtime_status=action_result.status)
             current_obs = _latest_observation(native_execution.obs_batch)
             _release_columnar_observation(native_execution.obs_batch)
 
@@ -2218,14 +2344,16 @@ def run_episode(
                 current_observation=current_observation,
                 keyframe_policy_index=policy_index,
             )
-            followup_paths = _observation_path_map(
-                [*start_observations, *sliding_observations, current_observation]
-            )
+            grasp_request = None
 
-            def commit_followup(output: dict[str, Any]) -> None:
-                _validate_keyframe_candidate(
-                    output, follow_inputs.get("keyframe_policy", {}), followup_paths,
-                )
+            def commit_followup(output: dict[str, Any], planner_inputs: Mapping[str, Any]) -> None:
+                nonlocal grasp_request
+                if grasp_request is None:
+                    grasp_request = _grasp_request(
+                        client, planner_inputs, args.vlm_point_coordinate_space, episode_deadline,
+                        record_followup_attempt, run_dir=run_dir,
+                        separate_front=save_grounding_front if separate_grasp else None,
+                    )
                 # Keep the separate request's coordinates out of planning logs and retries.
                 execution_output = dict(output) if separate_grasp else output
                 _validate_next_grounding(
@@ -2259,16 +2387,12 @@ def run_episode(
                 )
 
             separate_grasp = verification["separate_grasp_grounding"]
-            grasp_request = _grasp_request(
-                client, follow_inputs, args.vlm_point_coordinate_space, episode_deadline, record_followup_attempt,
-                run_dir=run_dir,
-                separate_front=save_grounding_front if separate_grasp else None,
-            )
             followup = _infer_followup(
                 client=client, memory=memory, task_config=task_config, inputs=follow_inputs,
                 run_dir=run_dir, contracts=contracts, point_coordinate_space=args.vlm_point_coordinate_space,
                 attempts=args.planner_attempts, episode_deadline=episode_deadline, native_step=native_step,
                 record_attempt=record_followup_attempt, commit=commit_followup,
+                decision_index=decision_index, policy_index=policy_index,
                 finger_positions=current_obs.get("gripper_state_list"),
                 pre_release_finger_positions=action_result.info.get("pre_release_finger_positions_m"),
             )
@@ -2276,18 +2400,6 @@ def run_episode(
                 "call": decision_index, "action_steps": native_step, **followup.pop("view_counts"),
             })
             output = followup["output"]
-            if memory.uses_keyframes:
-                memory.save_keyframe_selection(
-                    keyframe_save=output.get("keyframe_save"),
-                    observation_paths=followup_paths,
-                    description=followup["planning"]["output"].get("keyframe_description"),
-                    policy_index=policy_index,
-                    capture_context=_keyframe_capture_context(
-                        output.get("keyframe_save"),
-                        planning_call=decision_index,
-                        executed_subgoal_key=execution["subgoal_key"],
-                    ),
-                )
             _write_information_source_artifacts(memory, source_dir)
             decision_output = output
             if separate_grasp and (next_execution := memory.current_execution()) is not None:

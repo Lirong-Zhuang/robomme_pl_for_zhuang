@@ -21,7 +21,7 @@ from .task_description import get_task_description
 
 
 TASK_CONFIG_SCHEMA_VERSION = "task_config.v2"
-INIT_PROMPT_VERSION = "minimal_task_config_v53_cycle_ordinals"
+INIT_PROMPT_VERSION = "minimal_task_config_v54_text_keyframes"
 DIRECT_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_direct_json_v1"
 ON_DEMAND_INIT_PROMPT_VERSION = f"{INIT_PROMPT_VERSION}_on_demand_examples_v3"
 
@@ -435,7 +435,7 @@ Runtime-placeholder contract (an exact source-dependent API):
 - The init planner itself must derive the reusable subgoal forms and their exact
   action mappings from the task description, representative task-goal examples,
   and action-candidate resource. Include those mappings, relevant object roles,
-  task notes and keyframe rules in both system prompts. Write the task's ordering
+  task notes and memory usage in both system prompts. Keep capture rules in the writer policy. Write the task's ordering
   requirements in planning.ordering_rules and its completion test in
   planning.stop_condition. The runtime passes both fields verbatim as
   {{planning_policy}} to both planners. Do not copy sequencing or stopping rules
@@ -472,11 +472,13 @@ Runtime-placeholder contract (an exact source-dependent API):
   is non-empty it must additionally contain {{keyframe_policy}} and
   {{saved_keyframe}}. keyframe_policy is a runtime object copied from the applicable
   task_config.keyframes entry and includes its task_config_ref and exact save_when
-  condition. saved_keyframe is null before capture and otherwise explicitly carries
-  the saved image and description. The prompt must not verify a subgoal. It must
+  condition. saved_keyframe is null before capture. The prompt must not verify a subgoal. It must
   require JSON with exactly subgoal_sequence, next_subgoal_key, next_subgoal,
   arguments, and grounding when keyframes is empty. When keyframes is non-empty, it
-  must require exactly those fields plus keyframe_save. If a supplied frame
+  must require those fields plus keyframe_save. For keyframes without video_subgoal_list,
+  also require keyframe_description in the same response (null when unsaved).
+  If the active policy is a sequence, also require boolean keyframe_stop_reached
+  indicating a saved terminal frame. If a supplied frame
   already meets save_when, copy its exact observation ID into keyframe_save in
   this call. Otherwise use null. Every subgoal_sequence entry must contain exactly
   subgoal_key, subgoal, and arguments. The next fields must duplicate the first
@@ -497,17 +499,21 @@ Runtime-placeholder contract (an exact source-dependent API):
   status (completed, in_progress or failed) and failure_id in verification_result.
   Treat that verdict as final. Do not request visual verification or output any of
   these three fields. Use the current image for live planning and grounding.
-  When keyframes is non-empty also include {{keyframe_policy}}, {{saved_keyframe}},
-  {{subgoal_start_observations}} and {{recent_observations}} for keyframe capture.
+  When keyframes is non-empty also include {{saved_keyframe}}.
+  For keyframes without video_subgoal_list, this is text memory including new evidence
+  from this attempt. The verifier handles capture independently of its action verdict.
+  The follow-up planner sees only the current view and text. It never requests process
+  frames, selects keyframes or returns capture fields. Keep these out of its prompt.
+  Only when BOTH video_subgoal_list and keyframes are enabled, include
+  {{keyframe_policy}}, {{subgoal_start_observations}} and {{recent_observations}} for capture.
   When video_subgoal_list is enabled also include {{video_subgoal_list}} as the
   locked video-derived ordered list. Never request robot state.
   Require next_subgoal_id and grounding. Select an open instance_id for an
   existing step, STOP to finish, or NEW to add a missing step. Only NEW needs
   next_subgoal_key, next_subgoal and arguments. Optional supersede_ids can
   retire obsolete pending or failed steps. The harness alone updates statuses.
-  For keyframe tasks also require keyframe_save and keyframe_description
-  (both null when no image is saved). On every
-  keyframe-task call, inspect both the sliding-window observations and current
+  Only for combined video-list and keyframe tasks, also require keyframe_save
+  and keyframe_description (both null when no image is saved). On each such call, inspect both the sliding-window observations and current
   observation against save_when in the supplied keyframe_policy object. Save as
   soon as an eligible candidate is supplied: return its exact observation ID in
   keyframe_save in that same call, even if the action is still in_progress or
@@ -529,8 +535,8 @@ Runtime-placeholder contract (an exact source-dependent API):
 - In each generated planning system prompt, explicitly identify every non-goal information
   source selected in planning.information_sources as a necessary reference for
   subgoal planning together with task_goal. A keyframe task must plan from task_goal
-  plus the newly selected keyframe observation in the capture call, and from
-  task_goal plus saved_keyframe on later calls. A video-subgoal-list task must plan
+  and available evidence. At reset use selected observations. On follow-up use
+  saved_keyframe, including any new descriptions in the same call. A video-subgoal-list task must plan
   from task_goal plus video_subgoal_list on follow-up calls and must never replace or
   bypass that list using task_goal alone.
 
@@ -539,14 +545,16 @@ Information-source transport is covered by the required conditional placeholders
   {{current_observations}}.
 - A video-derived subgoal list or strategy saved for later calls arrives explicitly
   inside {{video_subgoal_list}}, separate from {{task_memory}}.
-- Saved keyframes and their descriptions arrive explicitly inside
+- Saved keyframe evidence arrives explicitly inside
   {{saved_keyframe}} for the current capture policy, separate from {{task_memory}}.
   Harness supplies evidence from other saved policies separately and makes it
   available for planning; keep the generated placeholder set unchanged.
-  For single capture saved_keyframe contains one image placeholder;
-  for sequence capture it contains the ordered saved observations, their image
-  placeholders and descriptions, saved_count, the frame-count upper bound, and the
-  observable stop condition.
+  Without video_subgoal_list, store only task-relevant facts for later planning.
+  Write description_instruction to preserve visible identities, stable spatial
+  references and uncertain matches. For swaps preserve ordered motion and the
+  resulting correspondence. Do not retain routine grasp or placement progress.
+  Include earlier images alongside descriptions only for combined video-list
+  and keyframe tasks.
 - The applicable keyframe entry and exact save_when condition arrive inside
   {{keyframe_policy}}, as an object whose task_config_ref identifies its source.
 Do not introduce alternate aliases such as {{video_observations}},

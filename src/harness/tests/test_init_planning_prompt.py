@@ -71,9 +71,10 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
             self.assertNotIn(key, followup)
         self.assertEqual(set(restored["vlm_prompts"]), {"first_planning", "followup_planning"})
         self.assertNotIn("{acceptance_criteria}", followup)
-        for template in (first, followup):
-            self.assertIn("plus keyframe_save", template)
-            self.assertIn("{keyframe_policy}", template)
+        self.assertIn("plus keyframe_save and keyframe_description", first)
+        self.assertIn("{keyframe_policy}", first)
+        self.assertNotIn("keyframe_save", followup)
+        self.assertNotIn("{keyframe_policy}", followup)
 
     def test_init_cannot_replace_verifier_or_reintroduce_release_checks(self) -> None:
         resources = Path(__file__).resolve().parents[1] / "resources"
@@ -283,7 +284,7 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
 
         repaired = prepare_generated_task_config(config, catalog, task_name="PickHighlight")
         template = repaired["vlm_prompts"]["followup_planning"]["user_prompt_template"]
-        self.assertIn("{keyframe_policy}", template)
+        self.assertNotIn("{keyframe_policy}", template)
         self.assertIn("{saved_keyframe}", template)
         self.assertNotIn("{video_subgoal_list}", template)
         self.assertEqual(repaired["keyframes"], original["keyframes"])
@@ -353,8 +354,8 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         self.assertNotIn("highlight", criteria)
         self.assertNotIn("disk", criteria)
         followup = config["vlm_prompts"]["followup_planning"]
-        self.assertIn("{recent_observations}", followup["user_prompt_template"])
-        self.assertIn("keyframe_description", followup["system_prompt"])
+        self.assertNotIn("{recent_observations}", followup["user_prompt_template"])
+        self.assertNotIn("keyframe_description", followup["system_prompt"])
         self.assertIn("withdrawal", " ".join(resolved.acceptance["visual_guidance"]))
 
     def test_direct_prompt_version_is_distinct(self) -> None:
@@ -556,7 +557,7 @@ class DirectInitPlanningPromptTests(unittest.TestCase):
         repaired = prepare_generated_task_config(config, catalog, task_name="ButtonUnmaskSwap")
         for phase in ("first_planning", "followup_planning"):
             template = repaired["vlm_prompts"][phase]["user_prompt_template"]
-            self.assertIn("{keyframe_policy}", template)
+            self.assertEqual("{keyframe_policy}" in template, phase == "first_planning")
             self.assertNotIn('{"grounding": null}', template)
         self.assertIn("{task_memory}", repaired["vlm_prompts"]["followup_planning"]["user_prompt_template"])
 

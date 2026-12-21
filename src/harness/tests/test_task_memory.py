@@ -333,7 +333,7 @@ def test_stop_output_canonicalization_fixes_text_arguments_and_grounding_key(
     assert output["arguments"] == {}
 
 
-def test_first_plan_creates_state_and_append_only_event(tmp_path: Path) -> None:
+def test_first_plan_creates_only_state_snapshot(tmp_path: Path) -> None:
     memory = _memory(tmp_path)
 
     state = memory.commit_first_plan(
@@ -344,7 +344,7 @@ def test_first_plan_creates_state_and_append_only_event(tmp_path: Path) -> None:
     assert state["current_subgoal"]["subgoal_key"] == "pickup_cube"
     assert state["current_subgoal"]["instance_id"] == "sg-0001"
     assert state["plan"]["sequence"][1]["subgoal_key"] == "put_into_bin"
-    assert state["event_cursor"] == 1
+    assert "event_cursor" not in state
 
     execution = memory.current_execution()
     assert execution is not None
@@ -356,8 +356,7 @@ def test_first_plan_creates_state_and_append_only_event(tmp_path: Path) -> None:
         "The held object is a red cube."
     )
 
-    events = memory.query_events()
-    assert [event["type"] for event in events] == ["plan_created"]
+    assert list(memory.episode_dir.iterdir()) == [memory.episode_dir / "task_state.json"]
     assert json.loads((memory.episode_dir / "task_state.json").read_text()) == state
 
 
@@ -389,24 +388,28 @@ def test_current_key_resolves_trusted_action_callable(tmp_path: Path) -> None:
     assert action() == "picked"
 
 
-def test_action_events_do_not_mark_subgoal_completed(tmp_path: Path) -> None:
+def test_action_snapshot_does_not_mark_subgoal_completed(tmp_path: Path) -> None:
     memory = _memory(tmp_path)
     memory.commit_first_plan(
         task_goal="Put one red cube into the bin.",
         planner_output=_first_plan_output(),
     )
 
-    started = memory.record_action_started(request_id="request-1")
-    finished = memory.record_action_finished(
-        runtime_status="returned",
-        artifact_refs=["observations/0001.json"],
-    )
+    started = memory.record_action_started()
+    assert memory.load_state()["last_action"] == started
+    assert started["status"] == "started"
+    finished = memory.record_action_finished(runtime_status="returned")
 
     state = memory.load_state()
     assert state["progress"]["completed_subgoal_ids"] == []
     assert state["current_subgoal"]["subgoal_key"] == "pickup_cube"
     assert started["action_name"] == "solve_pickup"
-    assert finished["runtime_status"] == "returned"
+    assert state["last_action"] == finished
+    assert finished == {
+        "action_name": "solve_pickup", "subgoal_id": "sg-0001",
+        "runtime_status": "returned", "status": "finished",
+    }
+    assert not (memory.episode_dir / "task_events.jsonl").exists()
 
 
 def test_followup_inputs_include_only_completed_subgoal_history_and_acceptance(
@@ -505,8 +508,9 @@ def test_keyframe_task_selects_trusted_observation_id_and_saves_path(
         "description": "The highlight is visible on the red cube at left.",
         "policy_index": 0,
     }
-    events = memory.query_events(event_type="task_state_field_updated")
-    assert events[-1]["source"] == "keyframe_observation:current_overall"
+    assert "event_id" not in state["last_verification"]
+    assert memory.load_state() == state
+    assert not (memory.episode_dir / "task_events.jsonl").exists()
 
     later_inputs = memory.build_followup_inputs(
         verification_parameters={"k": 3},
@@ -518,8 +522,6 @@ def test_keyframe_task_selects_trusted_observation_id_and_saves_path(
         "task_config_ref": "task_config.keyframes[0]",
         "task_state_ref": "persistent_facts.keyframes.highlight_reveal",
         "observation_id": "current_overall",
-        "image": "<image>",
-        "image_path": "/episode/frames/0002.png",
         "description": "The highlight is visible on the red cube at left.",
     }
 
@@ -595,7 +597,7 @@ def test_full_single_policy_ignores_reused_window_id_at_a_new_path(tmp_path: Pat
         task_goal="Pick the highlighted cube.",
         planner_output={**_first_plan_output(), "keyframe_save": "current_front"},
     )
-    memory.save_keyframe_selection(
+    original = memory.save_keyframe_selection(
         keyframe_save="current_front",
         observation_paths={"current_front": "/episode/call_0/current_front.png"},
         description="The red cube is visible.",
@@ -607,18 +609,14 @@ def test_full_single_policy_ignores_reused_window_id_at_a_new_path(tmp_path: Pat
         description="The red cube is covered.",
     )
 
-    events = memory.query_events(event_type="keyframe_save_ignored")
-    assert len(events) == 1
-    assert events[0]["reason"] == "single_keyframe_already_saved"
-    assert events[0]["observation_id"] == "current_front"
-    assert state["event_cursor"] == events[0]["event_id"]
+    assert state == memory.load_state() == original
     inputs = memory.build_followup_inputs(
         verification_parameters={"k": 3},
         subgoal_start_observations=["start"],
         recent_observations=["recent"],
         current_observation="current_front",
     )
-    assert inputs["saved_keyframe"]["image_path"] == "/episode/call_0/current_front.png"
+    assert "image_path" not in inputs["saved_keyframe"]
     assert inputs["saved_keyframe"]["description"] == "The red cube is visible."
 
 
@@ -662,21 +660,16 @@ def test_sequence_keyframe_appends_until_frame_count(tmp_path: Path) -> None:
         "observations": [
             {
                 "observation_id": "overall_1",
-                "image": "<image>",
-                "image_path": "/episode/frames/0001.png",
                 "description": (
                     "The tracked container is moving from left toward center."
                 ),
             },
             {
-                "reference": (
-                    "Use keyframe container_tracking[1] as earlier visual evidence. "
-                    "This frame was captured during execution of subgoal press_second_button "
-                    "(selected in planning call 2)."
+                "capture_context": (
+                    "during execution of subgoal press_second_button "
+                    "(selected in planning call 2)"
                 ),
                 "observation_id": "overall_2",
-                "image": "<image>",
-                "image_path": "/episode/frames/0002.png",
                 "description": "The tracked container has settled at center-right.",
             },
         ],
@@ -688,10 +681,7 @@ def test_sequence_keyframe_appends_until_frame_count(tmp_path: Path) -> None:
         observation_paths={"overall_3": "/episode/frames/0003.png"},
         description="Another later observation.",
     )
-    assert unchanged["persistent_facts"] == state["persistent_facts"]
-    assert memory.query_events(event_type="keyframe_save_ignored")[-1]["reason"] == (
-        "keyframe_sequence_at_capacity"
-    )
+    assert unchanged == memory.load_state() == state
 
 
 def test_saved_evidence_remains_available_when_capture_switches_policy(tmp_path: Path) -> None:
@@ -719,12 +709,11 @@ def test_saved_evidence_remains_available_when_capture_switches_policy(tmp_path:
     )
     assert inputs["keyframe_policy"]["capture_available"] is True
     assert inputs["saved_keyframe"] is None
-    assert inputs["retained_keyframes"][0]["image_path"] == "/episode/initial.png"
+    assert "image_path" not in inputs["retained_keyframes"][0]
     assert inputs["retained_keyframes"][0]["task_config_ref"] == "task_config.keyframes[0]"
-    assert inputs["retained_keyframes"][0]["reference"] == (
-        "Use keyframe highlight_reveal as earlier visual evidence. "
-        "This frame was captured at the start of execution, before any action "
-        "(selected in planning call 0)."
+    assert inputs["retained_keyframes"][0]["capture_context"] == (
+        "at the start of execution, before any action "
+        "(selected in planning call 0)"
     )
 
 
@@ -1017,7 +1006,11 @@ def test_dynamic_followup_subgoal_is_appended_to_prefix_plan(tmp_path: Path) -> 
     assert state["current_subgoal"]["subgoal_key"] == "pickup_cube"
 
 
-def test_event_query_filters_by_type_and_subgoal(tmp_path: Path) -> None:
+def test_existing_event_file_is_ignored_and_preserved(tmp_path: Path) -> None:
+    episode_dir = tmp_path / "episode"
+    episode_dir.mkdir()
+    legacy = episode_dir / "task_events.jsonl"
+    legacy.write_text("incomplete legacy record", encoding="utf-8")
     memory = _memory(tmp_path)
     memory.commit_first_plan(
         task_goal="Put one red cube into the bin.",
@@ -1026,18 +1019,13 @@ def test_event_query_filters_by_type_and_subgoal(tmp_path: Path) -> None:
     memory.record_action_started()
     memory.record_action_finished(runtime_status="returned")
 
-    events = memory.query_events(
-        event_type="action_finished",
-        subgoal_id="sg-0001",
-    )
-
-    assert len(events) == 1
-    assert events[0]["action_name"] == "solve_pickup"
+    state = memory.update_persistent_facts({"target": "blue"})
+    assert _memory(tmp_path).load_state() == state
+    assert state["persistent_facts"]["target"] == "blue"
+    assert legacy.read_text(encoding="utf-8") == "incomplete legacy record"
 
 
-def test_configured_task_state_field_updates_state_and_event_log(
-    tmp_path: Path,
-) -> None:
+def test_configured_task_state_field_persists_in_snapshot(tmp_path: Path) -> None:
     memory = _memory(tmp_path)
     memory.commit_first_plan(
         task_goal="Put one red cube into the bin.",
@@ -1047,16 +1035,12 @@ def test_configured_task_state_field_updates_state_and_event_log(
     state = memory.set_task_state_field(
         "persistent_facts.keyframes.highlight_reveal",
         {"targets": ["red cube at back left"]},
-        source="keyframe-0001",
     )
 
     assert state["persistent_facts"]["keyframes"]["highlight_reveal"] == {
         "targets": ["red cube at back left"]
     }
-    events = memory.query_events(event_type="task_state_field_updated")
-    assert events[0]["field_path"] == (
-        "persistent_facts.keyframes.highlight_reveal"
-    )
+    assert _memory(tmp_path).load_state() == state
 
 
 def test_task_state_is_rejected_with_different_config(tmp_path: Path) -> None:

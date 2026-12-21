@@ -2,9 +2,8 @@
 
 The VLM plans with stable ``subgoal_key`` values and ordinary-language subgoals.
 This module resolves trusted actions and acceptance criteria from the task config,
-keeps the complete internal ``task_state.json`` for execution and recovery, derives
-a status-bearing plan and recent failures for follow-up calls, and appends detailed events
-to ``task_events.jsonl`` for audit or recovery.
+keeps the current plan, verification and persistent facts in one atomic
+``task_state.json`` snapshot, and derives compact inputs for follow-up calls.
 
 The implementation assumes one writer per episode directory. It never executes an
 action by name; callers must resolve the returned action name through their own
@@ -21,8 +20,6 @@ import string
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
-from datetime import timezone
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +71,16 @@ _FOLLOWUP_STATUS_ALIASES = {
     "unknown": "in_progress",
     "failure": "failed",
 }
+
+
+def uses_text_keyframes(config: Mapping[str, Any]) -> bool:
+    """Keep the original image transport for video-list tasks, including hybrids."""
+    sources = config.get("planning", {}).get("information_sources", ())
+    return bool(config.get("keyframes")) and "video_subgoal_list" not in sources
+
+
+def sequence_closed(policy: Mapping[str, Any], records: list[dict[str, Any]]) -> bool:
+    return len(records) >= policy["frame_count"] or bool(records and records[-1].get("stop_reached"))
 
 
 def followup_verification_parameters(
@@ -380,78 +387,6 @@ class TaskStateStore:
                 temporary_path.unlink()
 
 
-class TaskEventLog:
-    """Append and query detailed JSONL events for audit and recovery."""
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._next_event_id = self._find_next_event_id()
-
-    def _find_next_event_id(self) -> int:
-        if not self.path.exists():
-            return 1
-        last_id = 0
-        with self.path.open(encoding="utf-8") as stream:
-            for line_number, line in enumerate(stream, start=1):
-                if not line.strip():
-                    continue
-                event = json.loads(line)
-                event_id = event.get("event_id")
-                if not isinstance(event_id, int) or event_id <= last_id:
-                    raise ValueError(
-                        f"invalid event_id at {self.path}:{line_number}"
-                    )
-                last_id = event_id
-        return last_id + 1
-
-    def append(self, event_type: str, **fields: Any) -> dict[str, Any]:
-        event = {
-            "event_id": self._next_event_id,
-            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-            "type": _required_string("event_type", event_type),
-            **_json_copy(fields),
-        }
-        with self.path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(event, ensure_ascii=False) + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        self._next_event_id += 1
-        return event
-
-    def query(
-        self,
-        *,
-        event_type: str | None = None,
-        subgoal_id: str | None = None,
-        after_event_id: int = 0,
-        limit: int | None = None,
-    ) -> list[dict[str, Any]]:
-        if not self.path.exists():
-            return []
-        if after_event_id < 0:
-            raise ValueError("after_event_id must be non-negative")
-        if limit is not None and limit < 1:
-            raise ValueError("limit must be positive")
-
-        matches: list[dict[str, Any]] = []
-        with self.path.open(encoding="utf-8") as stream:
-            for line in stream:
-                if not line.strip():
-                    continue
-                event = json.loads(line)
-                if event["event_id"] <= after_event_id:
-                    continue
-                if event_type is not None and event.get("type") != event_type:
-                    continue
-                if subgoal_id is not None and event.get("subgoal_id") != subgoal_id:
-                    continue
-                matches.append(event)
-                if limit is not None and len(matches) >= limit:
-                    break
-        return matches
-
-
 def execution_context(state: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Any]:
     """Identity evidence for the verifier, without proposed or future steps."""
     grasps = {s["subgoal_key"] for s in config["subgoals"] if s["action_name"] in _GRASP_ACTIONS}
@@ -474,7 +409,7 @@ def execution_context(state: Mapping[str, Any], config: Mapping[str, Any]) -> di
 
 
 class TaskMemory:
-    """High-level task state, event log, and subgoal-resolution API."""
+    """High-level task state and subgoal-resolution API."""
 
     def __init__(
         self,
@@ -528,9 +463,9 @@ class TaskMemory:
                     f"keyframes[{index}].save_description must be true"
                 )
         self.keyframe_policies = keyframe_policies
+        self.text_keyframes = uses_text_keyframes(self.task_config)
         self.resolver = SubgoalResolver(task_config, allowed_action_names)
         self.state_store = TaskStateStore(self.episode_dir / "task_state.json")
-        self.event_log = TaskEventLog(self.episode_dir / "task_events.jsonl")
 
     @classmethod
     def from_paths(
@@ -704,7 +639,7 @@ class TaskMemory:
                 "first planner output must contain exactly subgoal_sequence, "
                 f"next_subgoal_key, next_subgoal, arguments, grounding{suffix}"
             )
-        keyframe_save = self._keyframe_selection(planner_output)
+        self._validate_keyframe_selection(planner_output)
         grounding = normalize_vlm_grounding(planner_output.get("grounding"))
 
         raw_sequence = planner_output.get("subgoal_sequence")
@@ -726,24 +661,15 @@ class TaskMemory:
         ]
         sequence[0]["status"] = "active"
         sequence[0]["attempt"] = 1
-        plan_id = "plan-0001"
-        event = self.event_log.append(
-            "plan_created",
-            plan_id=plan_id,
-            task_goal=_required_string("task_goal", task_goal),
-            subgoal_sequence=sequence,
-            grounding=grounding,
-            keyframe_save=keyframe_save,
-        )
         state = {
             "schema_version": _TASK_STATE_SCHEMA_VERSION,
             "task_config": {
                 "schema_version": self.task_config.get("schema_version"),
                 "sha256": self.task_config_hash,
             },
-            "task_goal": task_goal,
+            "task_goal": _required_string("task_goal", task_goal),
             "plan": {
-                "plan_id": plan_id,
+                "plan_id": "plan-0001",
                 "sequence": sequence,
                 "current_index": 0,
                 "next_instance_number": len(sequence) + 1,
@@ -758,7 +684,6 @@ class TaskMemory:
             "last_action": None,
             "last_verification": None,
             "recent_failures": [],
-            "event_cursor": event["event_id"],
         }
         self.state_store.save(state)
         return _json_copy(state)
@@ -800,60 +725,29 @@ class TaskMemory:
             raise TypeError(f"registered action {action_name!r} is not callable")
         return action
 
-    def record_action_started(self, **metadata: Any) -> dict[str, Any]:
-        state = self._required_state()
-        execution = self.current_execution()
-        if execution is None:
-            raise RuntimeError("cannot start an action after STOP")
-        event = self.event_log.append(
-            "action_started",
-            subgoal_id=execution["instance_id"],
-            subgoal_key=execution["subgoal_key"],
-            action_name=execution["action_name"],
-            attempt=execution["attempt"],
-            metadata=metadata,
-        )
-        state["last_action"] = {
-            "status": "started",
-            "event_id": event["event_id"],
-            "subgoal_id": execution["instance_id"],
-            "action_name": execution["action_name"],
-        }
-        state["event_cursor"] = event["event_id"]
-        self.state_store.save(state)
-        return event
+    def record_action_started(self) -> dict[str, Any]:
+        return self._record_action("started")
 
-    def record_action_finished(
-        self,
-        *,
-        runtime_status: str,
-        artifact_refs: list[str] | None = None,
-        **metadata: Any,
-    ) -> dict[str, Any]:
+    def record_action_finished(self, *, runtime_status: str) -> dict[str, Any]:
+        return self._record_action("finished", _required_string("runtime_status", runtime_status))
+
+    def _record_action(self, status: str, runtime_status: str | None = None) -> dict[str, Any]:
         state = self._required_state()
-        execution = self.current_execution()
-        if execution is None:
-            raise RuntimeError("cannot finish an action after STOP")
-        event = self.event_log.append(
-            "action_finished",
-            subgoal_id=execution["instance_id"],
-            subgoal_key=execution["subgoal_key"],
-            action_name=execution["action_name"],
-            attempt=execution["attempt"],
-            runtime_status=_required_string("runtime_status", runtime_status),
-            artifact_refs=list(artifact_refs or []),
-            metadata=metadata,
-        )
-        state["last_action"] = {
-            "status": "finished",
-            "event_id": event["event_id"],
-            "subgoal_id": execution["instance_id"],
-            "action_name": execution["action_name"],
-            "runtime_status": runtime_status,
+        current = state["current_subgoal"]
+        if current is None:
+            raise RuntimeError("cannot record an action after STOP")
+        action = {
+            "status": status,
+            "subgoal_id": current["instance_id"],
+            "action_name": self.resolver.resolve_planner_payload(
+                {key: current[key] for key in _PLANNER_SUBGOAL_FIELDS}
+            ).action_name,
         }
-        state["event_cursor"] = event["event_id"]
+        if runtime_status is not None:
+            action["runtime_status"] = runtime_status
+        state["last_action"] = action
         self.state_store.save(state)
-        return event
+        return action
 
     @classmethod
     def canonicalize_verification(
@@ -900,7 +794,7 @@ class TaskMemory:
                 "follow-up output must contain exactly description, status, failure_id, "
                 f"next_subgoal_key, next_subgoal, arguments, grounding{suffix}"
             )
-        keyframe_save = self._keyframe_selection(planner_output)
+        self._validate_keyframe_selection(planner_output)
         grounding = normalize_vlm_grounding(planner_output.get("grounding"))
 
         status = _verified_followup_status(planner_output.get("status"))
@@ -945,7 +839,7 @@ class TaskMemory:
             }
             state["recent_failures"] = [*state.get("recent_failures", []), failure][-RECENT_FAILURE_LIMIT:]
 
-        next_instance = self._transition_state(
+        self._transition_state(
             state=state,
             status=status,
             current=current,
@@ -954,26 +848,12 @@ class TaskMemory:
             supersede_ids=planner_output.get("supersede_ids", []),
         )
         state["current_grounding"] = grounding
-        event = self.event_log.append(
-            "verification_and_transition",
-            subgoal_id=current["instance_id"],
-            subgoal_key=current["subgoal_key"],
-            status=status,
-            failure_id=failure_id,
-            description=description,
-            next_subgoal=next_instance,
-            supersede_ids=planner_output.get("supersede_ids", []),
-            grounding=grounding,
-            keyframe_save=keyframe_save,
-        )
         state["last_verification"] = {
-            "event_id": event["event_id"],
             "subgoal_id": current["instance_id"],
             "status": status,
             "failure_id": failure_id,
             "description": description,
         }
-        state["event_cursor"] = event["event_id"]
         self.state_store.save(state)
         return _json_copy(state)
 
@@ -1022,10 +902,10 @@ class TaskMemory:
             )
             saved = inputs["saved_keyframe"]
             inputs["keyframe_policy"]["capture_available"] = (
-                saved is None or not saved.get("capacity_reached", True)
+                saved is None or (not saved.get("capacity_reached", True) and not saved.get("stop_reached"))
             )
             other_evidence = [
-                {**keyframe, "save_when": self.keyframe_policies[index]["save_when"]}
+                keyframe if self.text_keyframes else {**keyframe, "save_when": self.keyframe_policies[index]["save_when"]}
                 for index in range(len(self.keyframe_policies))
                 if index != keyframe_policy_index
                 if (keyframe := self._saved_keyframe_input(state, index)) is not None
@@ -1110,6 +990,7 @@ class TaskMemory:
         policy_index: int = 0,
         overwrite: bool = False,
         capture_context: str | None = None,
+        stop_reached: bool = False,
     ) -> dict[str, Any]:
         """Resolve one VLM observation ID and retain its trusted image address.
 
@@ -1117,7 +998,7 @@ class TaskMemory:
         execution loop. The loop later calls this method with its trusted ID-to-path
         mapping. This method stores the resolved reference in the configured compact
         task-state field; it does not copy or move the image file itself.
-        Once a policy is full, later selections are logged and ignored
+        Once a policy is full, later selections are ignored
         unless overwrite is explicitly requested.
         """
 
@@ -1144,22 +1025,10 @@ class TaskMemory:
         full_sequence = (
             capture_mode == "sequence"
             and isinstance(existing, list)
-            and len(existing) >= policy["frame_count"]
+            and sequence_closed(policy, existing)
         )
         full_single = capture_mode == "single" and existing is not None
         if not overwrite and (full_single or full_sequence):
-            event = self.event_log.append(
-                "keyframe_save_ignored",
-                reason=(
-                    "single_keyframe_already_saved" if full_single
-                    else "keyframe_sequence_at_capacity"
-                ),
-                policy_index=policy_index,
-                field_path=field_path,
-                observation_id=observation_id,
-            )
-            state["event_cursor"] = event["event_id"]
-            self.state_store.save(state)
             return _json_copy(state)
 
         if not isinstance(observation_paths, Mapping):
@@ -1183,6 +1052,10 @@ class TaskMemory:
             "description": _required_string("description", description),
             "policy_index": policy_index,
         }
+        if stop_reached:
+            if capture_mode != "sequence" or not self.text_keyframes:
+                raise ValueError("stop_reached requires a text keyframe sequence")
+            record["stop_reached"] = True
         if capture_context is not None:
             record["capture_context"] = _required_string("capture_context", capture_context)
 
@@ -1209,17 +1082,9 @@ class TaskMemory:
                         f"content: {observation_id!r} at {image_path!r}"
                     )
             records.append(record)
-            return self.set_task_state_field(
-                field_path,
-                records,
-                source=f"keyframe_observation:{observation_id}",
-            )
+            return self.set_task_state_field(field_path, records)
 
-        return self.set_task_state_field(
-            field_path,
-            record,
-            source=f"keyframe_observation:{observation_id}",
-        )
+        return self.set_task_state_field(field_path, record)
 
     def update_persistent_facts(
         self,
@@ -1227,11 +1092,6 @@ class TaskMemory:
     ) -> dict[str, Any]:
         state = self._required_state()
         state["persistent_facts"].update(_json_copy(dict(facts)))
-        event = self.event_log.append(
-            "persistent_facts_updated",
-            facts=dict(facts),
-        )
-        state["event_cursor"] = event["event_id"]
         self.state_store.save(state)
         return _json_copy(state)
 
@@ -1239,15 +1099,8 @@ class TaskMemory:
         self,
         field_path: str,
         value: Any,
-        *,
-        source: str,
     ) -> dict[str, Any]:
-        """Set one configured dotted path under ``persistent_facts``.
-
-        Keyframe and video-derived policies use this method for the compact value
-        needed by normal follow-up calls. The same update is appended to the event
-        log so the full provenance remains available for recovery.
-        """
+        """Set one configured dotted path under ``persistent_facts``."""
 
         path = _required_string("field_path", field_path)
         parts = path.split(".")
@@ -1269,18 +1122,8 @@ class TaskMemory:
             target = child
         target[parts[-1]] = _json_copy(value)
 
-        event = self.event_log.append(
-            "task_state_field_updated",
-            field_path=path,
-            value=value,
-            source=_required_string("source", source),
-        )
-        state["event_cursor"] = event["event_id"]
         self.state_store.save(state)
         return _json_copy(state)
-
-    def query_events(self, **filters: Any) -> list[dict[str, Any]]:
-        return self.event_log.query(**filters)
 
     def _expected_output_fields(self, base_fields: set[str]) -> set[str]:
         fields = set(base_fields)
@@ -1313,6 +1156,12 @@ class TaskMemory:
 
         def observation_input(item: Mapping[str, Any], label: str) -> dict[str, Any]:
             context = item.get("capture_context")
+            if self.text_keyframes:
+                return {
+                    "observation_id": item["observation_id"],
+                    "description": item["description"].replace("<image>", r"\u003cimage>"),
+                    **({"capture_context": context} if context else {}),
+                }
             reference = {}
             if context:
                 reference["reference"] = (
@@ -1349,6 +1198,7 @@ class TaskMemory:
                 "saved_count": len(observations),
                 "frame_count_upper_bound": frame_count,
                 "capacity_reached": len(observations) >= frame_count,
+                **({"stop_reached": True} if saved and saved[-1].get("stop_reached") else {}),
                 "stop_when": policy["stop_when"],
                 "observations": observations,
             }
@@ -1360,13 +1210,10 @@ class TaskMemory:
             **observation_input(saved, label),
         }
 
-    def _keyframe_selection(self, planner_output: Mapping[str, Any]) -> str | None:
-        if not self.uses_keyframes:
-            return None
+    def _validate_keyframe_selection(self, planner_output: Mapping[str, Any]) -> None:
         value = planner_output.get(_KEYFRAME_SAVE_FIELD)
-        if value is None:
-            return None
-        return _required_string(_KEYFRAME_SAVE_FIELD, value)
+        if self.uses_keyframes and value is not None:
+            _required_string(_KEYFRAME_SAVE_FIELD, value)
 
     @staticmethod
     def _task_state_field_value(state: Mapping[str, Any], field_path: str) -> Any:
@@ -1442,7 +1289,7 @@ class TaskMemory:
         next_resolved: ResolvedSubgoal | None,
         selected_id: str | None,
         supersede_ids: list[str],
-    ) -> dict[str, Any] | None:
+    ) -> None:
         self._apply_verdict(state, status)
         plan = state["plan"]
         sequence = plan["sequence"]
@@ -1461,7 +1308,7 @@ class TaskMemory:
                 raise ValueError("STOP requires next_subgoal_id=STOP")
             state["current_subgoal"] = None
             plan["current_index"] = len(sequence)
-            return None
+            return
 
         if selected_id is None:
             # Older semantic callers can reuse an unambiguous open step. Never guess
@@ -1492,7 +1339,6 @@ class TaskMemory:
         step["attempt"] += 1
         plan["current_index"] = index
         state["current_subgoal"] = step
-        return _json_copy(step)
 
     @staticmethod
     def _new_instance(

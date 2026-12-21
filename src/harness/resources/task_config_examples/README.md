@@ -40,8 +40,9 @@ renders the verifier using the executed action's trusted rules, `object_roles`
 and the current subgoal's task-specific checks. Separate the manipulated object
 from its destination. For BinFill leave both `solve_put_into_bin` acceptance
 arrays empty. Its entry and disappearance rules apply only to that action.
-For tasks using only `task_goal`, the planner normally sees the current overall
-image. Demonstration and keyframe tasks retain their visual references.
+For goal-only and non-video keyframe tasks, the follow-up planner normally sees
+one current overall image. The verifier retains the process window. Video-list
+tasks retain the existing demonstration references.
 
 - `first_planning` is called once before any subgoal has executed. It performs no
   verification. It builds the concrete sequence currently inferable from the
@@ -57,8 +58,8 @@ image. Demonstration and keyframe tasks retain their visual references.
   `next_subgoal_id` and provide fresh `grounding`. Keep the same active ID on
   `in_progress`. Use `NEW` with the key, text and arguments for an additional
   step or `STOP` to finish. Use `supersede_ids` only for explicitly replaced
-  pending or failed steps. For keyframe tasks also return `keyframe_save` and
-  `keyframe_description`, both null when no frame is saved.
+  pending or failed steps. Only a combined video-list and keyframe task adds
+  `keyframe_save` and `keyframe_description` to this planner response.
 
 Only the selected grasp requires VLM `grounding`. The harness renders its role,
 color policy, and coordinate convention from the action catalog and runner settings.
@@ -88,7 +89,7 @@ Object identity and operational notes are intentionally separate:
 - Applicable entries from both fields are inlined into the generated first and
   follow-up system prompts. Neither field is passed as a runtime placeholder.
 
-Runtime memory is split into two files inside each episode directory:
+Runtime memory uses one snapshot per episode.
 
 - `task_state.json` stores the internal `task_state.v3` snapshot. The verifier
   receives prior completed texts in execution order in `{task_state}`. For each
@@ -98,22 +99,25 @@ Runtime memory is split into two files inside each episode directory:
   (`pending`, `active`, `completed`, `failed` or `superseded`). The latest three
   prior failures retain the ID, key, text, attempt, failure ID and description.
   The state changes once a valid transition is accepted.
-- `task_events.jsonl` is an append-only detailed event log read only for audit,
-  recovery, or explicit history lookup.
 
-`harness.task_memory.TaskMemory` owns both files and provides first-plan commit,
-action-event recording, combined verification/transition commit, current action and
-acceptance lookup, compact follow-up input construction, and filtered event queries.
-Video-derived facts and keyframe descriptions declare a `task_state_field` under
-`persistent_facts`; `set_task_state_field()` writes that compact value and appends
-the same update to the detailed event log.
+`harness.task_memory.TaskMemory` updates the snapshot atomically. It keeps
+the latest action and verification result alongside the plan. Keyframe and
+video-derived facts use a configured `task_state_field` under `persistent_facts`.
 
-Only configs with a non-empty `keyframes` list add `keyframe_save` to every first
-and follow-up planner result. Its value is either `null` or an exact observation ID
-supplied by the execution loop. `TaskMemory.save_keyframe_selection()` validates
-that ID against the loop's trusted ID-to-image-path mapping and stores the resolved
-image reference at the configured `task_state_field`. It never accepts a VLM-invented
-path and does not copy or move the underlying image file.
+For `task_goal + keyframes`, first planning selects and describes a matching
+reset observation in one response. Subsequent capture belongs to the verifier
+while the policy is open. Capture is independent of action status. Return
+`keyframe_save` as an exact supplied overall observation ID and
+`keyframe_description` as text, both null if no new evidence qualifies.
+For a sequence also return boolean `keyframe_stop_reached`, true only when
+retaining the terminal observation. The harness resolves image paths locally.
+The follow-up planner reads the descriptions, including a new one in this call.
+It never selects frames or writes descriptions. Bind all live grasp points to
+the current image.
+
+For combined video-list and keyframe tasks, keep the original first-planning
+ID selection and separate description, then let follow-up planning select and
+describe frames using the supplied images.
 
 Use multiple keyframes (a `sequence` or several `single` policies) only when
 both conditions hold:
@@ -135,7 +139,7 @@ if the earlier identity must be remembered. An additional policy requires the
 current task text to explicitly describe a separate change after covering, such
 as an occluding object moving again or switching places with another one.
 
-For an active policy, select an eligible frame in the first planning call that
+For an active policy, select an eligible frame in the first call that
 receives one. Compare the chronological process frames and the final outcome
 against `save_when`. When a transient cue disappears in the final image, select
 the earlier matching process frame in that same call. For single capture, choose
@@ -145,28 +149,24 @@ Multiple keyframe policies can coexist in one episode. Each
 `capture_mode: "single"` policy uses `frame_count: 1` and stops after one save.
 `capture_mode: "sequence"` uses `frame_count` greater than one as a safety upper
 bound, requires an observable `stop_when`, and may append one matching observation
-on each planning call until `stop_when` is satisfied or the upper bound is reached.
+in each window until `stop_when` is satisfied or the upper bound is reached.
 The first observation satisfying `stop_when` is retained as the terminal frame when
 capacity remains. Existing partial sequence evidence does not close an otherwise
 active policy. Every keyframe policy sets `save_description: true`, and every
 retained observation must have the description requested by
 `description_instruction`.
 
-Those configs also add `{keyframe_policy}` to their user prompts. TaskMemory builds
-this runtime object directly from the applicable `task_config.keyframes[index]`
-entry and adds a `task_config_ref` such as `task_config.keyframes[0]`. Consequently,
-the exact `save_when`, view, capture, description, and destination settings are
-visible in every relevant user message without relying on a system-prompt paraphrase.
-The runtime marks whether that policy can still accept a save. Once full, further
-save requests are logged and ignored without interrupting execution.
-They additionally receive `{saved_keyframe}` explicitly: `null` before capture. A
-single policy then receives one retained image-placeholder reference, trusted image
-path, observation ID, and description. A sequence policy receives its ordered saved
-observations and descriptions together with `saved_count`, the frame-count upper
-bound, and the stop condition. Saved evidence from other policies is supplied
-alongside that input when available. Video-list configs similarly receive the locked ordered list as
-`{video_subgoal_list}` on every follow-up call. Their system prompts mark these
-objects, together with `task_goal`, as mandatory subgoal-planning references.
+The writer receives `{keyframe_policy}` with the exact `save_when` condition,
+description instructions and policy reference. Use `description_instruction`
+to request identifiable objects, stable relative positions, observed changes
+and any uncertainty. For a sequence, describe the ordered motion through the
+selected frame. Skip unchanged facts and routine robot progress.
+
+The planner receives `{saved_keyframe}`, initially null, along with evidence
+from other saved policies. For non-video tasks, this carries text and capture
+context. For combined video-list and keyframe tasks, it retains images and
+descriptions. Video-list tasks also receive the locked ordered list in
+`{video_subgoal_list}` on every follow-up call.
 
 The JSON files store prompt newlines as `\n`, as required by strict JSON. To view
 one prompt as normal formatted text without changing what the VLM receives, run:

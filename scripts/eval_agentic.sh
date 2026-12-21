@@ -20,7 +20,7 @@ cd "$REPO_ROOT"
 # Task goal + single keyframe: PickHighlight, ButtonUnmask,
 # Task goal + keyframes: ButtonUnmaskSwap,
 # Use ALL to run every RoboMME task, or provide a comma-separated subset.
-TASKS="${TASKS:-BinFill, PickXtimes, SwingXtimes}"
+TASKS="${TASKS:-BinFill, PickXtimes, SwingXtimes, PickHighlight, ButtonUnmask, ButtonUnmaskSwap}"
 
 # Exact comma-separated episode IDs override NUM_EPISODES. Leave empty to run
 # episode IDs 0..NUM_EPISODES-1.
@@ -52,9 +52,9 @@ DEPTH_SCALE=0.001
 # Change this value to 256, 512, 768, 1024, etc. before launching eval.
 GROUNDING_CAMERA_RESOLUTION="${GROUNDING_CAMERA_RESOLUTION:-768}"
 
-SAVE_DIR="${SAVE_DIR:-runs/evaluation/agentic_v1.3}"
+SAVE_DIR="${SAVE_DIR:-runs/evaluation/agentic_v2.0}"
 # Used exactly as written; no model-name suffix is added automatically.
-RUN_NAME="${RUN_NAME:-test_v1.3.6}"
+RUN_NAME="${RUN_NAME:-test_v2.0.0}"
 RESULT_DIR="$SAVE_DIR/$RUN_NAME"
 # true deletes this run directory; false resumes non-error episode records and
 # reuses an already generated task config.
