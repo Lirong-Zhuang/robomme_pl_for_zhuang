@@ -8,14 +8,11 @@ import hashlib
 import json
 import os
 import shutil
-import string
 import sys
 import time
 import traceback
 from collections import deque
 from collections.abc import Mapping
-from dataclasses import asdict
-from dataclasses import is_dataclass
 from dataclasses import replace
 from datetime import datetime
 from datetime import timezone
@@ -52,23 +49,32 @@ from harness.grounding.opencv_segmenter import DEFAULT_COMPACT_DEPTH_JUMP_M
 from harness.grounding.visualization import draw_grounding_overlay
 from harness.grounding_prompt import coordinate_instruction
 from harness.grounding_prompt import grasp_requirements
-from harness.grounding_prompt import render_followup_output
-from harness.grounding_prompt import render_grounding_prompt
-from harness.grounding_prompt import render_subgoal_arguments
 from harness.init_planning import ACTION_CATALOG_PATH
 from harness.init_planning import EXAMPLE_MODES
 from harness.init_planning import init_prompt_version
 from harness.init_planning import run_init_planning
 from harness.init_planning import validate_task_config
-from harness.prompts.verification import capture_prompt
-from harness.prompts.verification import verification_prompt
-from harness.prompts.verification import verification_sections
+from harness.runtime.keyframes import CAPTURE_FIELDS as _CAPTURE_FIELDS
+from harness.runtime.keyframes import active_keyframe_policy as _active_keyframe_policy
+from harness.runtime.keyframes import keyframe_capture_context as _keyframe_capture_context
+from harness.runtime.keyframes import observation_path_map as _observation_path_map
+from harness.runtime.keyframes import planner_environment_history as _planner_environment_history
+from harness.runtime.keyframes import text_capture as _text_capture
+from harness.runtime.keyframes import validate_keyframe_candidate as _validate_keyframe_candidate
+from harness.runtime.planning import build_planner_messages as _build_planner_messages
+from harness.runtime.rendering import render_image_input as _render_image_input
+from harness.runtime.rendering import render_prompt_inputs as _render_prompt_inputs  # noqa: F401
+from harness.runtime.rendering import render_value as _render_value
+from harness.runtime.runner import episode_requests
+from harness.runtime.runner import resume_episodes
+from harness.runtime.verification import build_verification_messages as _build_verification_messages
+from harness.shared.artifacts import jsonable as _jsonable
+from harness.shared.artifacts import write_json as _write_json
+from harness.shared.artifacts import write_jsonl as _write_jsonl
 from harness.task_memory import RECENT_FAILURE_LIMIT
 from harness.task_memory import SubgoalResolver
 from harness.task_memory import TaskMemory
 from harness.task_memory import followup_verification_parameters
-from harness.task_memory import sequence_closed
-from harness.task_memory import uses_text_keyframes
 from harness.vlm_client import AgenticVLMClient
 from harness.vlm_client import VLMJSONResponseError
 from mme_vla_suite.reporter_gripper_tool import DEFAULT_GRIPPER_ENDPOINT_BUFFER
@@ -82,7 +88,6 @@ from utils import TASK_NAME_LIST
 
 GROUNDING_CAMERA_NAME = "grounding_camera"
 AGENTIC_VERSION = "v2.0.0"
-_CAPTURE_FIELDS = {"keyframe_save", "keyframe_description", "keyframe_stop_reached"}
 VLM_GROUNDING_IMAGE_SHAPE = (256, 256)
 ROBOMME_EPISODE_STATUSES = frozenset({"success", "fail", "timeout", "error"})
 
@@ -341,59 +346,6 @@ def _make_env_with_grounding_camera(
             setattr(task_type, "_default_sensor_configs", own_property)
         else:
             delattr(task_type, "_default_sensor_configs")
-
-
-def _jsonable(value: Any) -> Any:
-    if is_dataclass(value) and not isinstance(value, type):
-        return _jsonable(asdict(value))
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, np.ndarray):
-        return value.tolist()
-    if isinstance(value, np.generic):
-        return value.item()
-    if hasattr(value, "detach"):
-        value = value.detach()
-    if hasattr(value, "cpu"):
-        value = value.cpu()
-    if hasattr(value, "tolist") and not isinstance(value, (str, bytes)):
-        return value.tolist()
-    if isinstance(value, Mapping):
-        return {str(key): _jsonable(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_jsonable(item) for item in value]
-    if isinstance(value, (str, int, float, bool)) or value is None:
-        return value
-    return repr(value)
-
-
-def _write_json(path: Path, value: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(_jsonable(value), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    os.replace(temporary, path)
-
-
-def _write_jsonl(path: Path, values: list[Mapping[str, Any]]) -> None:
-    """Atomically replace a JSONL file so interrupted runs remain resumable."""
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    try:
-        with temporary.open("w", encoding="utf-8") as stream:
-            for value in values:
-                stream.write(
-                    json.dumps(_jsonable(value), ensure_ascii=False) + "\n"
-                )
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
 
 
 def _observation_ids(value: Any) -> list[str]:
@@ -801,267 +753,6 @@ def _check_followup_images(
             actual[f"{prefix}_{view}"] = len(paths)
         actual[f"k_{view}"] = actual[f"sliding_{view}"] + actual[f"current_{view}"]
     return actual
-
-
-def _render_value(value: Any) -> str:
-    if isinstance(value, str):
-        return value
-    return json.dumps(_jsonable(value), ensure_ascii=False, indent=2)
-
-
-def _render_image_input(value: Any, *, run_dir: Path) -> tuple[str, list[str]]:
-    """Render run-relative image paths and resolve the ordered attachments for vLLM."""
-    if isinstance(value, str):
-        return value, []
-
-    rendered = _jsonable(value)
-    relative_paths: list[str] = []
-
-    def shorten_paths(item: Any) -> None:
-        if isinstance(item, dict):
-            if item.get("image") == "<image>":
-                image_path = item.get("image_path")
-                if not isinstance(image_path, str):
-                    raise ValueError("an <image> object is missing image_path")
-                absolute_path = (run_dir / Path(image_path).expanduser()).resolve()
-                relative_path = os.path.relpath(absolute_path, run_dir)
-                item["image_path"] = relative_path
-                relative_paths.append(relative_path)
-            for key, child in item.items():
-                if key not in {"image", "image_path"}:
-                    shorten_paths(child)
-        elif isinstance(item, list):
-            for child in item:
-                shorten_paths(child)
-
-    shorten_paths(rendered)
-    return (
-        json.dumps(rendered, ensure_ascii=False, indent=2),
-        [str(run_dir / path) for path in relative_paths],
-    )
-
-
-def _render_prompt_inputs(
-    template: str, inputs: Mapping[str, Any], run_dir: Path,
-) -> tuple[str, list[str]]:
-    rendered: dict[str, str] = {}
-    image_paths: list[str] = []
-    formatter = string.Formatter()
-    retained_keyframes = inputs.get("retained_keyframes")
-    for _, field_name, _, _ in formatter.parse(template):
-        if field_name is None:
-            continue
-        if field_name not in inputs:
-            raise ValueError(f"planner input is missing {field_name!r}")
-        if field_name in {"acceptance_criteria", "verification_result", "execution_context",
-                          "planning_policy", "task_memory"}:
-            # Text from a model cannot introduce extra vision tokens.
-            rendered[field_name] = json.dumps(
-                inputs[field_name], ensure_ascii=False, separators=(",", ":")
-            ).replace("<image>", r"\u003cimage>")
-            continue
-        rendered[field_name], paths = _render_image_input(inputs[field_name], run_dir=run_dir)
-        image_paths.extend(paths)
-        if field_name == "saved_keyframe" and retained_keyframes:
-            evidence, paths = _render_image_input(retained_keyframes, run_dir=run_dir)
-            rendered[field_name] += "\n\nSaved evidence from other keyframe policies\n" + evidence
-            image_paths.extend(paths)
-    user_prompt = template.format_map(rendered)
-    placeholder_count = user_prompt.count("<image>")
-    if placeholder_count != len(image_paths):
-        raise ValueError(
-            f"planner prompt has {placeholder_count} image placeholders but "
-            f"{len(image_paths)} paths"
-        )
-    return user_prompt, image_paths
-
-
-def _build_verification_messages(
-    task_config: Mapping[str, Any], inputs: Mapping[str, Any], run_dir: Path,
-    *, memory_only: bool = False,
-) -> tuple[list[dict[str, str]], list[str]]:
-    write_memory = uses_text_keyframes(task_config) and inputs["keyframe_policy"]["capture_available"]
-    mode = inputs["keyframe_policy"]["capture_mode"] if write_memory else None
-    template = "\n\n".join(verification_sections(
-        uses_keyframes=bool(task_config.get("keyframes")), write_memory=write_memory, memory_only=memory_only,
-    ))
-    user, paths = _render_prompt_inputs(template, inputs, run_dir)
-    return [
-        {"role": "system", "content": verification_prompt(capture_mode=mode, memory_only=memory_only)},
-        {"role": "user", "content": user},
-    ], paths
-
-
-def _build_planner_messages(
-    task_config: Mapping[str, Any],
-    *,
-    run_dir: Path,
-    prompt_name: str,
-    inputs: Mapping[str, Any],
-    point_coordinate_space: str,
-    contracts: GroundingContractRegistry,
-    resolver: SubgoalResolver,
-) -> tuple[list[dict[str, str]], list[str]]:
-    prompt = task_config["vlm_prompts"][prompt_name]
-    template = prompt["user_prompt_template"]
-    system_prompt = prompt["system_prompt"]
-    first_plan = prompt_name == "first_planning"
-    policy = {k: task_config["planning"][k] for k in ("ordering_rules", "stop_condition")}
-    user_prompt, image_paths = _render_prompt_inputs(template, {**inputs, "planning_policy": policy}, run_dir)
-    system_prompt = render_grounding_prompt(
-        system_prompt, task_config["subgoals"], contracts.contract, point_coordinate_space,
-        use_instance_ids=not first_plan,
-    )
-    system_prompt += "\n\n" + render_subgoal_arguments(resolver, first_plan=first_plan)
-    text_memory = uses_text_keyframes(task_config)
-    if text_memory:
-        if first_plan:
-            system_prompt += "\n\n" + capture_prompt(inputs["keyframe_policy"]["capture_mode"])
-        else:
-            system_prompt += (
-                "\n\nUse the supplied environment descriptions for identity, including transient cues "
-                "that disappeared. Resolve motion in order. Ground only on the current view. "
-                "Do not select frames or write memory."
-            )
-    elif "keyframe_policy" in inputs:
-        system_prompt += (
-            "\n\nUse the labeled keyframes from all supplied policies for planning. "
-            "Each label identifies when that image was captured relative to execution. "
-            "A transient cue shown in an earlier keyframe still counts as observed "
-            "after it disappears from the current view. "
-            "Apply keyframe_save only to the current keyframe_policy. "
-            "Set keyframe_save to one supplied observation ID string or JSON null. "
-            "Return keyframe_save=null when capture_available is false."
-        )
-    if first_plan:
-        video_config = task_config.get("planning", {}).get("video_subgoal_list")
-        if isinstance(video_config, Mapping) and video_config.get("description_instruction"):
-            system_prompt += (
-                "\n\nEvidence to retain in the ordered video-derived list\n"
-                + video_config["description_instruction"]
-            )
-    else:
-        system_prompt += "\n\n" + render_followup_output(
-            uses_keyframes=bool(task_config.get("keyframes")) and not text_memory,
-        )
-    return (
-        [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        image_paths,
-    )
-
-
-def _active_keyframe_policy(memory: TaskMemory) -> int:
-    if not memory.uses_keyframes:
-        return 0
-    state = memory.load_state()
-    for index, policy in enumerate(memory.keyframe_policies):
-        value: Any = state if state else {}
-        for part in str(policy["task_state_field"]).split("."):
-            value = value.get(part) if isinstance(value, Mapping) else None
-        if value is None:
-            return index
-        if policy["capture_mode"] == "sequence" and not sequence_closed(policy, value):
-            return index
-    return len(memory.keyframe_policies) - 1
-
-
-def _observation_path_map(values: list[dict[str, Any]]) -> dict[str, str]:
-    return {
-        item["observation_id"]: item["overall"]["image_path"]
-        for item in values
-        if "overall" in item
-    }
-
-
-def _keyframe_capture_context(
-    observation_id: str | None,
-    *,
-    planning_call: int,
-    executed_subgoal_key: str | None = None,
-) -> str | None:
-    if observation_id is None:
-        return None
-    if executed_subgoal_key is None:
-        when = (
-            "at the start of execution, before any action"
-            if observation_id == "current_front" else "during the demonstration"
-        )
-    elif observation_id == "subgoal_start_front":
-        when = f"before execution of subgoal {executed_subgoal_key}"
-    elif observation_id == "current_front":
-        when = f"at the end of subgoal execution {executed_subgoal_key}"
-    else:
-        when = f"during execution of subgoal {executed_subgoal_key}"
-    return f"{when} (selected in planning call {planning_call})"
-
-
-def _text_capture(
-    reply: Mapping[str, Any], policy: Mapping[str, Any], paths: Mapping[str, str],
-) -> dict[str, Any]:
-    """Validate before either the verdict or the plan can advance state."""
-    fields = {"keyframe_save", "keyframe_description"}
-    if policy["capture_mode"] == "sequence":
-        fields.add("keyframe_stop_reached")
-    if _CAPTURE_FIELDS.intersection(reply) != fields:
-        raise ValueError(f"Expected capture fields: {sorted(fields)}")
-    selected = reply["keyframe_save"]
-    description = reply["keyframe_description"]
-    stop = reply.get("keyframe_stop_reached", False)
-    if type(stop) is not bool:
-        raise ValueError("keyframe_stop_reached must be boolean")
-    if selected is None:
-        if description is not None or stop:
-            raise ValueError("Without a frame, use null keyframe_description and no terminal event")
-        return {}
-    if not isinstance(selected, str) or selected not in paths or not policy["capture_available"]:
-        raise ValueError(f"keyframe_save must be a supplied overall ID from {list(paths)} or null")
-    if not isinstance(description, str) or not description.strip() or "<image>" in description:
-        raise ValueError("keyframe_description must be nonempty plain text")
-    return {"observation_id": selected, "description": description.strip(), "stop_reached": stop}
-
-
-def _planner_environment_history(
-    inputs: Mapping[str, Any], capture: Mapping[str, Any],
-) -> list[dict[str, Any]] | None:
-    """Present earlier policies first, without writer instructions or image references."""
-    history = []
-    for saved in [*inputs.get("retained_keyframes", []), inputs["saved_keyframe"]]:
-        if not saved:
-            continue
-        for item in saved.get("observations", [saved]):
-            history.append({
-                "cue": saved["task_state_ref"].rsplit(".", 1)[-1],
-                "when": item.get("capture_context", "earlier"),
-                "description": item["description"],
-            })
-        if saved.get("stop_reached"):
-            history[-1]["stop_reached"] = True
-    if capture:
-        history.append({
-            "cue": inputs["keyframe_policy"]["task_state_field"].rsplit(".", 1)[-1],
-            "when": "latest attempt", "description": capture["description"],
-            **({"stop_reached": True} if capture["stop_reached"] else {}),
-        })
-    return history or None
-
-
-def _validate_keyframe_candidate(
-    output: Mapping[str, Any],
-    policy: Mapping[str, Any],
-    observation_paths: Mapping[str, str],
-) -> None:
-    selected = output.get("keyframe_save")
-    if (
-        isinstance(selected, str)
-        and policy.get("capture_available")
-        and selected not in observation_paths
-    ):
-        raise ValueError(
-            f"keyframe_save must be one of {list(observation_paths)} or null; got {selected!r}"
-        )
 
 
 def _validate_next_grounding(
@@ -2633,27 +2324,9 @@ def main() -> None:
         _write_json(run_config_path, requested_config)
 
     records_path = run_dir / "episodes.jsonl"
-    completed: set[tuple[int, str, int]] = set()
-    records: list[dict[str, Any]] = []
+    records, completed = resume_episodes(records_path, overwrite=args.overwrite)
     init_failures: dict[str, dict[str, Any]] = {}
-    if records_path.exists() and not args.overwrite:
-        for line in records_path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            record = json.loads(line)
-            records.append(record)
-            if record.get("status") != "error":
-                completed.add(
-                    (record["repeat_id"], record["task"], record["episode_id"])
-                )
-    requested_by_task = {
-        task: [
-            (repeat_id, task, episode_id)
-            for repeat_id in range(1, args.num_repeats + 1)
-            for episode_id in episode_ids
-        ]
-        for task in tasks
-    }
+    requested_by_task = episode_requests(tasks, episode_ids, args.num_repeats)
     remaining = sum(key not in completed for keys in requested_by_task.values() for key in keys)
     timed_episodes = 0
     episode_seconds = 0.0
